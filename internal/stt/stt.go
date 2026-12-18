@@ -149,9 +149,10 @@ func (c *Client) transcribeCFWhisper(ctx context.Context, wav []byte) (Result, e
 		"language":                   c.opts.Language,
 		"task":                       "transcribe",
 		"beam_size":                  1,
-		"vad_filter":                 false,
+		"vad_filter":                 true,
 		"condition_on_previous_text": false,
-		"initial_prompt":             "Luno, öffne Chrome. Luno, öffne Antigravity. Luno, öffne Outlook. Luno, wechsle zu Chrome. Luno, geh auf heise punkt de. Luno, such auf YouTube nach. Luno, klick auf die Chatbox. Luno, schreib. Luno, scroll runter. Luno, rückgängig. Luno, abbrechen.",
+		// Short neutral proper-noun hint ONLY (never full commands, otherwise Whisper hallucinates commands on noise!).
+		"initial_prompt":             "Luno, Antigravity, Chrome, Outlook, Chatbox.",
 	}
 	raw, _ := json.Marshal(payload)
 	endpoint := fmt.Sprintf(

@@ -28,8 +28,9 @@ const (
 	numWaveBuffers    = 8
 	preRollSamples    = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Luno"/"Öff...") is never clipped
 	maxCaptureSamples = targetSampleRate * 14
-	vadSilenceChunks  = 12 // 12 * 40ms = 480 ms trailing silence ends a hands-free utterance
-	vadOnsetChunks    = 2  // 2 * 40ms = 80 ms speech onset debounce
+	vadSilenceChunks   = 11 // 11 * 40ms = 440 ms trailing silence ends a hands-free utterance
+	vadOnsetChunks     = 2  // 2 * 40ms = 80 ms speech onset debounce
+	vadMinSpeechChunks = 6  // >= 240 ms of active speech required (ignores brief keyboard taps / clicks)
 )
 
 // Utterance is a complete hands-free VAD speech segment ready for STT.
@@ -145,6 +146,7 @@ type AudioRecorder struct {
 	wakeVADEnabled bool
 	vadActive      bool
 	vadSpeechRun   int
+	vadTotalSpeech int
 	vadSilenceRun  int
 	vadNoiseFloor  float64
 	vadBuf         []int16
@@ -162,7 +164,7 @@ func NewAudioRecorder(deviceID int) *AudioRecorder {
 	return &AudioRecorder{
 		deviceID:      deviceID,
 		preRoll:       make([]int16, 0, preRollSamples),
-		vadNoiseFloor: 0.005,
+		vadNoiseFloor: 0.0015,
 		utterances:    make(chan Utterance, 4),
 		streamPCM:     make(chan []byte, 32),
 		streamAccum:   make([]int16, 0, targetSampleRate/10),
@@ -186,6 +188,7 @@ func (a *AudioRecorder) SetWakeVAD(enabled bool) {
 	if !enabled {
 		a.vadActive = false
 		a.vadSpeechRun = 0
+		a.vadTotalSpeech = 0
 		a.vadSilenceRun = 0
 		a.vadBuf = nil
 	}
@@ -394,10 +397,10 @@ func (a *AudioRecorder) EndPTT(sessionID uint64, postRollMs int) ([]byte, float6
 	HighPass85Hz(samples)
 	rawPeak := PeakPCM16(samples)
 	durSec := float64(len(samples)) / float64(targetSampleRate)
-	if rawPeak < 0.004 {
+	if rawPeak < 0.0025 {
 		return nil, durSec, rawPeak, errors.New("kein sprachsignal erkannt (stille)")
 	}
-	trimmed := TrimSilencePCM16(samples, 0.015, targetSampleRate*120/1000)
+	trimmed := TrimSilencePCM16(samples, math.Min(0.012, rawPeak*0.20), targetSampleRate*120/1000)
 	if len(trimmed) >= targetSampleRate/5 {
 		samples = trimmed
 		durSec = float64(len(samples)) / float64(targetSampleRate)
@@ -522,12 +525,15 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 		}
 		acRMS := math.Sqrt(acSq / float64(len(samples)))
 
-		thresh := math.Max(0.011, a.vadNoiseFloor*2.6)
+		// Adaptive low-level laptop mic VAD: works down to Peak ~0.015 (RMS ~0.0035) at normal distance
+		// while still tracking ambient fan/room noise dynamically.
+		thresh := math.Max(0.0032, a.vadNoiseFloor*2.3)
 		if !a.vadActive {
 			if acRMS >= thresh {
 				a.vadSpeechRun++
 				if a.vadSpeechRun >= vadOnsetChunks {
 					a.vadActive = true
+					a.vadTotalSpeech = a.vadSpeechRun
 					a.vadSilenceRun = 0
 					a.vadBuf = make([]int16, 0, targetSampleRate*4)
 					a.vadBuf = append(a.vadBuf, a.preRoll...)
@@ -536,11 +542,11 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 			} else {
 				a.vadSpeechRun = 0
 				// Slow EMA tracking of ambient room noise floor
-				a.vadNoiseFloor = a.vadNoiseFloor*0.97 + acRMS*0.03
-				if a.vadNoiseFloor < 0.002 {
-					a.vadNoiseFloor = 0.002
-				} else if a.vadNoiseFloor > 0.025 {
-					a.vadNoiseFloor = 0.025
+				a.vadNoiseFloor = a.vadNoiseFloor*0.96 + acRMS*0.04
+				if a.vadNoiseFloor < 0.0008 {
+					a.vadNoiseFloor = 0.0008
+				} else if a.vadNoiseFloor > 0.015 {
+					a.vadNoiseFloor = 0.015
 				}
 			}
 		} else {
@@ -549,12 +555,16 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 				a.vadSilenceRun++
 			} else {
 				a.vadSilenceRun = 0
+				a.vadTotalSpeech++
 			}
 			if a.vadSilenceRun >= vadSilenceChunks || len(a.vadBuf) >= maxCaptureSamples {
-				emitSamples = a.vadBuf
+				if a.vadTotalSpeech >= vadMinSpeechChunks {
+					emitSamples = a.vadBuf
+				}
 				a.vadBuf = nil
 				a.vadActive = false
 				a.vadSpeechRun = 0
+				a.vadTotalSpeech = 0
 				a.vadSilenceRun = 0
 			}
 		}
@@ -566,12 +576,12 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 	}
 	a.mu.Unlock()
 
-	if len(emitSamples) >= targetSampleRate/4 { // >= 250 ms
+	if len(emitSamples) >= targetSampleRate/3 { // >= 333 ms
 		HighPass85Hz(emitSamples)
 		rawPeak := PeakPCM16(emitSamples)
-		if rawPeak >= 0.012 {
-			trimmed := TrimSilencePCM16(emitSamples, 0.015, targetSampleRate*120/1000)
-			if len(trimmed) >= targetSampleRate/5 {
+		if rawPeak >= 0.006 {
+			trimmed := TrimSilencePCM16(emitSamples, math.Min(0.012, rawPeak*0.20), targetSampleRate*120/1000)
+			if len(trimmed) >= targetSampleRate/4 {
 				emitSamples = trimmed
 			}
 			NormalizePCM16(emitSamples)
