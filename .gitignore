@@ -1,0 +1,13 @@
+# Build outputs & local artifacts
+dist/
+bin/
+artifacts/
+*.exe
+*.zip
+*.log
+*.jsonl
+
+# Local secrets & user config
+.env
+.env.*
+config.local.json

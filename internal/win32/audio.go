@@ -1,0 +1,485 @@
+//go:build windows
+
+package win32
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	waveMapper        = ^uintptr(0) // (UINT)-1
+	waveFormatPCM     = 1
+	callbackEvent     = 0x00050000
+	whdrDone          = 0x00000001
+	whdrPrepared      = 0x00000002
+	mmSysErrNoError   = 0
+	targetSampleRate  = 16000
+	chunkMs           = 40
+	numWaveBuffers    = 8
+	preRollSamples    = targetSampleRate / 4 // 250 ms
+	maxCaptureSamples = targetSampleRate * 25
+)
+
+var (
+	modWinmm = windows.NewLazySystemDLL("winmm.dll")
+
+	procWaveInGetNumDevs      = modWinmm.NewProc("waveInGetNumDevs")
+	procWaveInGetDevCapsW     = modWinmm.NewProc("waveInGetDevCapsW")
+	procWaveInOpen            = modWinmm.NewProc("waveInOpen")
+	procWaveInClose           = modWinmm.NewProc("waveInClose")
+	procWaveInPrepareHeader   = modWinmm.NewProc("waveInPrepareHeader")
+	procWaveInUnprepareHeader = modWinmm.NewProc("waveInUnprepareHeader")
+	procWaveInAddBuffer       = modWinmm.NewProc("waveInAddBuffer")
+	procWaveInStart           = modWinmm.NewProc("waveInStart")
+	procWaveInStop            = modWinmm.NewProc("waveInStop")
+	procWaveInReset           = modWinmm.NewProc("waveInReset")
+)
+
+type waveFormatEx struct {
+	wFormatTag      uint16
+	nChannels       uint16
+	nSamplesPerSec  uint32
+	nAvgBytesPerSec uint32
+	nBlockAlign     uint16
+	wBitsPerSample  uint16
+	cbSize          uint16
+}
+
+type waveHdr struct {
+	lpData          uintptr
+	dwBufferLength  uint32
+	dwBytesRecorded uint32
+	dwUser          uintptr
+	dwFlags         uint32
+	dwLoops         uint32
+	lpNext          uintptr
+	reserved        uintptr
+}
+
+type waveInCapsW struct {
+	wMid           uint16
+	wPid           uint16
+	vDriverVersion uint32
+	szPname        [32]uint16
+	dwFormats      uint32
+	wChannels      uint16
+	wReserved1     uint16
+}
+
+// Compile-time ABI checks for 64-bit Windows WinMM structs.
+var (
+	_ [48 - unsafe.Sizeof(waveHdr{})]byte
+	_ [unsafe.Sizeof(waveHdr{}) - 48]byte
+)
+
+// AudioDeviceInfo describes an available Windows recording device.
+type AudioDeviceInfo struct {
+	ID       int
+	Name     string
+	Channels uint16
+}
+
+// ListAudioInputDevices enumerates Windows WaveIn recording devices.
+func ListAudioInputDevices() []AudioDeviceInfo {
+	n, _, _ := procWaveInGetNumDevs.Call()
+	out := make([]AudioDeviceInfo, 0, int(n))
+	for i := 0; i < int(n); i++ {
+		var caps waveInCapsW
+		r, _, _ := procWaveInGetDevCapsW.Call(uintptr(i), uintptr(unsafe.Pointer(&caps)), unsafe.Sizeof(caps))
+		if r == mmSysErrNoError {
+			out = append(out, AudioDeviceInfo{
+				ID:       i,
+				Name:     windows.UTF16ToString(caps.szPname[:]),
+				Channels: caps.wChannels,
+			})
+		}
+	}
+	return out
+}
+
+// AudioRecorder continuously captures audio via WinMM CALLBACK_EVENT into a pre-roll ring
+// and slices clean 16 kHz mono WAV payloads on Push-to-Talk boundaries.
+type AudioRecorder struct {
+	deviceID   int
+	sampleRate int
+	channels   int
+
+	hWaveIn uintptr
+	hEvent  windows.Handle
+	pinner  runtime.Pinner
+	headers [numWaveBuffers]waveHdr
+	buffers [numWaveBuffers][]byte
+
+	running atomic.Bool
+	stopCh  chan struct{}
+	doneCh  chan struct{}
+
+	mu        sync.Mutex
+	sessionID uint64
+	recording bool
+	preRoll   []int16
+	captured  []int16
+	lastRMS   float64
+	nextBuf   int
+}
+
+// NewAudioRecorder constructs a recorder (deviceID < 0 selects Windows WAVE_MAPPER).
+func NewAudioRecorder(deviceID int) *AudioRecorder {
+	return &AudioRecorder{
+		deviceID: deviceID,
+		preRoll:  make([]int16, 0, preRollSamples),
+	}
+}
+
+// Start opens the microphone with format fallback (16k Mono -> 48k Stereo -> 44.1k Stereo)
+// and begins background capture into the pre-roll ring.
+func (a *AudioRecorder) Start() error {
+	if a.running.Load() {
+		return nil
+	}
+	ev, err := windows.CreateEvent(nil, 0, 0, nil)
+	if err != nil {
+		return fmt.Errorf("CreateEvent failed: %w", err)
+	}
+
+	devID := waveMapper
+	if a.deviceID >= 0 {
+		devID = uintptr(a.deviceID)
+	}
+
+	type fmtCandidate struct {
+		rate     int
+		channels int
+	}
+	candidates := []fmtCandidate{
+		{16000, 1},
+		{48000, 2},
+		{48000, 1},
+		{44100, 2},
+		{44100, 1},
+	}
+
+	var hWave uintptr
+	var chosen fmtCandidate
+	var lastCode uintptr
+	for _, cand := range candidates {
+		wf := waveFormatEx{
+			wFormatTag:      waveFormatPCM,
+			nChannels:       uint16(cand.channels),
+			nSamplesPerSec:  uint32(cand.rate),
+			wBitsPerSample:  16,
+			nBlockAlign:     uint16(cand.channels * 2),
+			nAvgBytesPerSec: uint32(cand.rate * cand.channels * 2),
+		}
+		code, _, _ := procWaveInOpen.Call(
+			uintptr(unsafe.Pointer(&hWave)),
+			devID,
+			uintptr(unsafe.Pointer(&wf)),
+			uintptr(ev),
+			0,
+			callbackEvent,
+		)
+		if code == mmSysErrNoError && hWave != 0 {
+			chosen = cand
+			lastCode = 0
+			break
+		}
+		lastCode = code
+	}
+	if hWave == 0 {
+		_ = windows.CloseHandle(ev)
+		return fmt.Errorf("waveInOpen failed for all formats (mmresult=%d)", lastCode)
+	}
+
+	a.hWaveIn = hWave
+	a.hEvent = ev
+	a.sampleRate = chosen.rate
+	a.channels = chosen.channels
+
+	bytesPerChunk := (chosen.rate * chunkMs / 1000) * chosen.channels * 2
+	for i := 0; i < numWaveBuffers; i++ {
+		buf := make([]byte, bytesPerChunk)
+		a.buffers[i] = buf
+		a.pinner.Pin(&buf[0])
+		a.pinner.Pin(&a.headers[i])
+		a.headers[i] = waveHdr{
+			lpData:         uintptr(unsafe.Pointer(&buf[0])),
+			dwBufferLength: uint32(len(buf)),
+		}
+		if code, _, _ := procWaveInPrepareHeader.Call(hWave, uintptr(unsafe.Pointer(&a.headers[i])), unsafe.Sizeof(a.headers[i])); code != mmSysErrNoError {
+			a.cleanupOnError()
+			return fmt.Errorf("waveInPrepareHeader[%d] failed: %d", i, code)
+		}
+		if code, _, _ := procWaveInAddBuffer.Call(hWave, uintptr(unsafe.Pointer(&a.headers[i])), unsafe.Sizeof(a.headers[i])); code != mmSysErrNoError {
+			a.cleanupOnError()
+			return fmt.Errorf("waveInAddBuffer[%d] failed: %d", i, code)
+		}
+	}
+
+	if code, _, _ := procWaveInStart.Call(hWave); code != mmSysErrNoError {
+		a.cleanupOnError()
+		return fmt.Errorf("waveInStart failed: %d", code)
+	}
+
+	a.stopCh = make(chan struct{})
+	a.doneCh = make(chan struct{})
+	a.running.Store(true)
+	go a.readLoop()
+	return nil
+}
+
+func (a *AudioRecorder) cleanupOnError() {
+	if a.hWaveIn != 0 {
+		_, _, _ = procWaveInReset.Call(a.hWaveIn)
+		for i := 0; i < numWaveBuffers; i++ {
+			if a.headers[i].dwFlags&whdrPrepared != 0 {
+				_, _, _ = procWaveInUnprepareHeader.Call(a.hWaveIn, uintptr(unsafe.Pointer(&a.headers[i])), unsafe.Sizeof(a.headers[i]))
+			}
+		}
+		_, _, _ = procWaveInClose.Call(a.hWaveIn)
+		a.hWaveIn = 0
+	}
+	a.pinner.Unpin()
+	if a.hEvent != 0 {
+		_ = windows.CloseHandle(a.hEvent)
+		a.hEvent = 0
+	}
+}
+
+// Stop halts recording, drains WinMM buffers, unpins memory, and closes handles safely.
+func (a *AudioRecorder) Stop() {
+	if !a.running.Swap(false) {
+		return
+	}
+	close(a.stopCh)
+	if a.hEvent != 0 {
+		_ = windows.SetEvent(a.hEvent)
+	}
+	<-a.doneCh
+	a.cleanupOnError()
+}
+
+// SampleRate returns the negotiated hardware input sample rate.
+func (a *AudioRecorder) SampleRate() int { return a.sampleRate }
+
+// Channels returns the negotiated hardware channel count.
+func (a *AudioRecorder) Channels() int { return a.channels }
+
+// BeginPTT starts a new recording session (prepended with 250 ms pre-roll) and returns its session ID.
+func (a *AudioRecorder) BeginPTT() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sessionID++
+	a.captured = make([]int16, 0, targetSampleRate*4)
+	a.captured = append(a.captured, a.preRoll...)
+	a.recording = true
+	return a.sessionID
+}
+
+// EndPTT waits postRollMs to avoid clipping the final syllable, then finalizes ONLY if sessionID is still active.
+func (a *AudioRecorder) EndPTT(sessionID uint64, postRollMs int) ([]byte, float64, error) {
+	if postRollMs > 0 {
+		time.Sleep(time.Duration(postRollMs) * time.Millisecond)
+	}
+	a.mu.Lock()
+	if a.sessionID != sessionID {
+		a.mu.Unlock()
+		return nil, 0, errors.New("aufnahme durch neue Eingabe ersetzt")
+	}
+	a.recording = false
+	samples := make([]int16, len(a.captured))
+	copy(samples, a.captured)
+	a.captured = nil
+	a.mu.Unlock()
+
+	if len(samples) < targetSampleRate/5 { // < 200 ms
+		return nil, 0, errors.New("aufnahme zu kurz (< 200 ms)")
+	}
+	peak := NormalizePCM16(samples)
+	durSec := float64(len(samples)) / float64(targetSampleRate)
+	if peak < 0.004 {
+		return nil, durSec, errors.New("kein sprachsignal erkannt (stille)")
+	}
+	return EncodeWAV16kMono(samples), durSec, nil
+}
+
+// LastRMS returns the latest normalized input RMS level [0..1] for diagnostics.
+func (a *AudioRecorder) LastRMS() float64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastRMS
+}
+
+func (a *AudioRecorder) readLoop() {
+	defer close(a.doneCh)
+	for {
+		select {
+		case <-a.stopCh:
+			return
+		default:
+		}
+		_, _ = windows.WaitForSingleObject(a.hEvent, 100)
+		if !a.running.Load() {
+			return
+		}
+		// Consume completed WinMM buffers strictly in circular FIFO submission order.
+		for checked := 0; checked < numWaveBuffers; checked++ {
+			hdr := &a.headers[a.nextBuf]
+			if hdr.dwFlags&whdrDone == 0 {
+				break
+			}
+			idx := a.nextBuf
+			a.nextBuf = (a.nextBuf + 1) % numWaveBuffers
+			nBytes := int(hdr.dwBytesRecorded)
+			if nBytes > 0 && nBytes <= len(a.buffers[idx]) {
+				mono16k := convertTo16kMono(a.buffers[idx][:nBytes], a.sampleRate, a.channels)
+				a.ingestSamples(mono16k)
+			}
+			hdr.dwFlags &^= whdrDone
+			hdr.dwBytesRecorded = 0
+			if a.running.Load() {
+				_, _, _ = procWaveInAddBuffer.Call(a.hWaveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(*hdr))
+			}
+		}
+	}
+}
+
+func (a *AudioRecorder) ingestSamples(samples []int16) {
+	if len(samples) == 0 {
+		return
+	}
+	var sumSq float64
+	for _, s := range samples {
+		f := float64(s) / 32768.0
+		sumSq += f * f
+	}
+	rms := math.Sqrt(sumSq / float64(len(samples)))
+
+	a.mu.Lock()
+	a.lastRMS = rms
+	if a.recording {
+		rem := maxCaptureSamples - len(a.captured)
+		if rem > 0 {
+			if len(samples) > rem {
+				samples = samples[:rem]
+			}
+			a.captured = append(a.captured, samples...)
+		}
+	} else {
+		a.preRoll = append(a.preRoll, samples...)
+		if len(a.preRoll) > preRollSamples {
+			a.preRoll = append(a.preRoll[:0], a.preRoll[len(a.preRoll)-preRollSamples:]...)
+		}
+	}
+	a.mu.Unlock()
+}
+
+func convertTo16kMono(raw []byte, srcRate, srcChannels int) []int16 {
+	if srcChannels < 1 {
+		srcChannels = 1
+	}
+	frameBytes := srcChannels * 2
+	nFrames := len(raw) / frameBytes
+	if nFrames == 0 {
+		return nil
+	}
+
+	mono := make([]int16, nFrames)
+	for i := 0; i < nFrames; i++ {
+		var sum int32
+		base := i * frameBytes
+		for ch := 0; ch < srcChannels; ch++ {
+			off := base + ch*2
+			sum += int32(int16(binary.LittleEndian.Uint16(raw[off : off+2])))
+		}
+		mono[i] = int16(sum / int32(srcChannels))
+	}
+
+	if srcRate == targetSampleRate {
+		return mono
+	}
+	// Linear interpolation resample to 16 kHz.
+	outLen := int(int64(nFrames) * targetSampleRate / int64(srcRate))
+	if outLen <= 0 {
+		return nil
+	}
+	out := make([]int16, outLen)
+	ratio := float64(nFrames-1) / float64(max(outLen-1, 1))
+	for i := 0; i < outLen; i++ {
+		pos := float64(i) * ratio
+		idx := int(pos)
+		frac := pos - float64(idx)
+		if idx+1 < nFrames {
+			v := float64(mono[idx])*(1.0-frac) + float64(mono[idx+1])*frac
+			out[i] = int16(math.Round(v))
+		} else {
+			out[i] = mono[nFrames-1]
+		}
+	}
+	return out
+}
+
+// NormalizePCM16 applies gentle peak auto-gain (up to 10x, target 0.72 full-scale) and returns raw peak [0..1].
+func NormalizePCM16(samples []int16) float64 {
+	var maxAbs int32
+	for _, s := range samples {
+		v := int32(s)
+		if v < 0 {
+			v = -v
+		}
+		if v > maxAbs {
+			maxAbs = v
+		}
+	}
+	rawPeak := float64(maxAbs) / 32768.0
+	if rawPeak < 0.004 || rawPeak >= 0.65 {
+		return rawPeak
+	}
+	gain := 0.72 / rawPeak
+	if gain > 10.0 {
+		gain = 10.0
+	}
+	for i, s := range samples {
+		v := float64(s) * gain
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		samples[i] = int16(math.Round(v))
+	}
+	return rawPeak
+}
+
+// EncodeWAV16kMono wraps 16 kHz mono signed 16-bit PCM samples in a RIFF/WAVE header.
+func EncodeWAV16kMono(samples []int16) []byte {
+	dataLen := uint32(len(samples) * 2)
+	buf := make([]byte, 44+dataLen)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], 36+dataLen)
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], waveFormatPCM)
+	binary.LittleEndian.PutUint16(buf[22:24], 1)
+	binary.LittleEndian.PutUint32(buf[24:28], targetSampleRate)
+	binary.LittleEndian.PutUint32(buf[28:32], targetSampleRate*2)
+	binary.LittleEndian.PutUint16(buf[32:34], 2)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], dataLen)
+	for i, s := range samples {
+		binary.LittleEndian.PutUint16(buf[44+i*2:46+i*2], uint16(s))
+	}
+	return buf
+}

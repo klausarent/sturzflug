@@ -1,0 +1,108 @@
+package router
+
+import "testing"
+
+func mockKnownApp(q string) (string, bool) {
+	switch q {
+	case "chrome", "browser", "outlook", "terminal", "antigravity", "rechner":
+		return q, true
+	}
+	return "", false
+}
+
+func TestRouteGermanTier0(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantKind ActionKind
+		wantSub  string
+	}{
+		{"Stopp!", ActionCancel, ""},
+		{"abbrechen", ActionCancel, ""},
+		{"ja bitte", ActionConfirm, ""},
+		{"rückgängig", ActionUndo, ""},
+		{"mach das rückgängig", ActionUndo, ""},
+		{"öffne Chrome", ActionOpenApp, "chrome"},
+		{"wechsel zu Outlook", ActionOpenApp, "outlook"},
+		{"geh auf heise punkt de", ActionOpenURL, "https://heise.de"},
+		{"öffne YouTube", ActionOpenURL, "https://www.youtube.com"},
+		{"such auf YouTube nach Go Tutorial", ActionOpenURL, "https://www.youtube.com/results?search_query=go+tutorial"},
+		{"google nach Wetter Berlin", ActionOpenURL, "https://www.google.de/search?q=wetter+berlin"},
+		{"schreib Hallo schöne Grüße", ActionTypeText, "Hallo schöne Grüße"},
+		{"tipp auf Speichern", ActionClickTarget, "Speichern"},
+		{"tippe auf die Chatbox", ActionClickTarget, "Chatbox"},
+		{"klick auf die Chatbox", ActionClickTarget, "Chatbox"},
+		{"klick hier", ActionClickAt, "left"},
+		{"doppelklick hier", ActionClickAt, "double"},
+		{"rechtsklick da", ActionClickAt, "right"},
+		{"scroll runter", ActionScroll, ""},
+		{"neuer Tab", ActionHotkey, ""},
+		{"öffne Chrome und such nach Wetter Berlin", ActionNeedsPlan, ""},
+	}
+
+	for _, tc := range cases {
+		dec := RouteGerman(tc.in, mockKnownApp)
+		if dec.Kind != tc.wantKind {
+			t.Errorf("RouteGerman(%q): got kind=%s, want %s (reason=%s)", tc.in, dec.Kind, tc.wantKind, dec.Reason)
+			continue
+		}
+		switch tc.wantKind {
+		case ActionOpenApp:
+			if dec.AppName != tc.wantSub {
+				t.Errorf("RouteGerman(%q): got app=%q, want %q", tc.in, dec.AppName, tc.wantSub)
+			}
+		case ActionOpenURL:
+			if dec.URL != tc.wantSub {
+				t.Errorf("RouteGerman(%q): got url=%q, want %q", tc.in, dec.URL, tc.wantSub)
+			}
+		case ActionTypeText:
+			if dec.Text != tc.wantSub {
+				t.Errorf("RouteGerman(%q): got text=%q, want %q", tc.in, dec.Text, tc.wantSub)
+			}
+		case ActionClickTarget:
+			if dec.VisualTarget != tc.wantSub {
+				t.Errorf("RouteGerman(%q): got target=%q, want %q", tc.in, dec.VisualTarget, tc.wantSub)
+			}
+		case ActionClickAt:
+			if dec.ClickButton != tc.wantSub {
+				t.Errorf("RouteGerman(%q): got button=%q, want %q", tc.in, dec.ClickButton, tc.wantSub)
+			}
+		}
+	}
+}
+
+func TestDeicticDE(t *testing.T) {
+	yes := []string{
+		"klick dort drüben",
+		"mach das da auf",
+		"klick auf diesen Button hier",
+		"was ist unter der Maus",
+		"klick auf dieses Feld",
+	}
+	for _, s := range yes {
+		if !ContainsDeicticDE(s) {
+			t.Errorf("expected deictic=true for %q", s)
+		}
+	}
+	no := []string{
+		"klick auf die Chatbox",
+		"öffne Chrome",
+		"schreib Hallo Welt",
+		"Einstellungen öffnen",
+	}
+	for _, s := range no {
+		if ContainsDeicticDE(s) {
+			t.Errorf("expected deictic=false for %q", s)
+		}
+	}
+}
+
+func TestDestructiveFlag(t *testing.T) {
+	d := RouteGerman("Fenster schließen", mockKnownApp)
+	if !d.Destructive {
+		t.Errorf("expected Fenster schließen to be flagged destructive")
+	}
+	d2 := RouteGerman("klick auf Löschen", mockKnownApp)
+	if !d2.Destructive {
+		t.Errorf("expected klick auf Löschen to be flagged destructive")
+	}
+}

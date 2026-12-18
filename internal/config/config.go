@@ -1,0 +1,246 @@
+package config
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Config holds runtime settings for Sturzflug. Secrets are never logged or printed.
+type Config struct {
+	CloudflareAccountID string `json:"cloudflare_account_id"`
+	CloudflareToken     string `json:"cloudflare_token"`
+
+	// STTProvider: "cf-nova3" (default), "cf-whisper", or "openai-compat" (local whisper server)
+	STTProvider string `json:"stt_provider"`
+	STTBaseURL  string `json:"stt_base_url,omitempty"`
+	STTModel    string `json:"stt_model,omitempty"`
+	STTAPIKey   string `json:"stt_api_key,omitempty"`
+	Language    string `json:"language"`
+
+	// Grounder: Cloudflare Clef-2 2-stage coarse-to-fine grid
+	ClefModel       string `json:"clef_model"`
+	GrounderMaxW    int    `json:"grounder_max_w"`
+	GrounderMaxH    int    `json:"grounder_max_h"`
+	GrounderQuality int    `json:"grounder_jpeg_quality"`
+
+	// Planner: "auto" (Ollama local if reachable, else Cloudflare LLM), "ollama", "cf-llm", or "off"
+	PlannerMode    string `json:"planner_mode"`
+	OllamaURL      string `json:"ollama_url"`
+	OllamaModel    string `json:"ollama_model"`
+	CFPlannerModel string `json:"cf_planner_model"`
+
+	// Execution & UX
+	DryRun          bool   `json:"dry_run"`
+	ShowOverlay     bool   `json:"show_overlay"`
+	PrivacyGuard    bool   `json:"privacy_guard"`
+	SaveLastClick   bool   `json:"save_last_click"`
+	LastClickPath   string `json:"last_click_path,omitempty"`
+	AudioDeviceID   int    `json:"audio_device_id"` // -1 = WAVE_MAPPER (Windows default)
+	PTTPostRollMs   int    `json:"ptt_post_roll_ms"`
+	TakeoverPxDelta int    `json:"takeover_px_delta"`
+}
+
+// Default returns sensible German-first defaults for Windows 11.
+func Default() Config {
+	return Config{
+		STTProvider:     "cf-nova3",
+		STTModel:        "@cf/deepgram/nova-3",
+		Language:        "de",
+		ClefModel:       "@cf/cloudflare/clef-2",
+		GrounderMaxW:    960,
+		GrounderMaxH:    600,
+		GrounderQuality: 75,
+		PlannerMode:     "auto",
+		OllamaURL:       "http://127.0.0.1:11434",
+		OllamaModel:     "qwen2.5:3b",
+		CFPlannerModel:  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		DryRun:          false,
+		ShowOverlay:     true,
+		PrivacyGuard:    true,
+		SaveLastClick:   true,
+		AudioDeviceID:   -1,
+		PTTPostRollMs:   180,
+		TakeoverPxDelta: 22,
+	}
+}
+
+// DefaultConfigPath returns %APPDATA%\Sturzflug\config.json.
+func DefaultConfigPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return "sturzflug.config.json"
+	}
+	return filepath.Join(dir, "Sturzflug", "config.json")
+}
+
+// Load merges Defaults -> config.json -> .env fallback -> process environment variables.
+func Load(customPath string) (Config, error) {
+	cfg := Default()
+
+	cfgPath := customPath
+	if strings.TrimSpace(cfgPath) == "" {
+		cfgPath = DefaultConfigPath()
+	}
+	if data, err := os.ReadFile(cfgPath); err == nil {
+		if jErr := json.Unmarshal(data, &cfg); jErr != nil {
+			return cfg, jErr
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return cfg, err
+	}
+
+	// Read optional .env files (cwd first, then user home) only for missing values.
+	envMap := map[string]string{}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		mergeDotEnv(envMap, filepath.Join(home, ".env"))
+	}
+	mergeDotEnv(envMap, ".env")
+
+	lookup := func(keys ...string) string {
+		for _, k := range keys {
+			if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+				return v
+			}
+		}
+		for _, k := range keys {
+			if v := strings.TrimSpace(envMap[k]); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+
+	if v := lookup("STURZFLUG_CF_ACCOUNT_ID", "CLOUDFLARE_WINDIVE_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID"); v != "" {
+		cfg.CloudflareAccountID = v
+	}
+	if v := lookup("STURZFLUG_CF_TOKEN", "CLOUDFLARE_WINDIVE_AI_TOKEN", "CLOUDFLARE_API_TOKEN"); v != "" {
+		cfg.CloudflareToken = v
+	}
+	if v := lookup("STURZFLUG_STT_PROVIDER"); v != "" {
+		cfg.STTProvider = v
+	}
+	if v := lookup("STURZFLUG_STT_BASE_URL"); v != "" {
+		cfg.STTBaseURL = v
+	}
+	if v := lookup("STURZFLUG_STT_API_KEY"); v != "" {
+		cfg.STTAPIKey = v
+	}
+	if v := lookup("STURZFLUG_PLANNER_MODE"); v != "" {
+		cfg.PlannerMode = v
+	}
+	if v := lookup("STURZFLUG_OLLAMA_MODEL"); v != "" {
+		cfg.OllamaModel = v
+	}
+	if v := lookup("STURZFLUG_CLEF_MODEL"); v != "" {
+		cfg.ClefModel = v
+	}
+
+	// Normalize empty fields back to defaults.
+	def := Default()
+	if strings.TrimSpace(cfg.STTProvider) == "" {
+		cfg.STTProvider = def.STTProvider
+	}
+	if strings.TrimSpace(cfg.Language) == "" {
+		cfg.Language = def.Language
+	}
+	if strings.TrimSpace(cfg.ClefModel) == "" {
+		cfg.ClefModel = def.ClefModel
+	}
+	if cfg.GrounderMaxW <= 0 {
+		cfg.GrounderMaxW = def.GrounderMaxW
+	}
+	if cfg.GrounderMaxH <= 0 {
+		cfg.GrounderMaxH = def.GrounderMaxH
+	}
+	if cfg.GrounderQuality < 40 || cfg.GrounderQuality > 95 {
+		cfg.GrounderQuality = def.GrounderQuality
+	}
+	if strings.TrimSpace(cfg.OllamaURL) == "" {
+		cfg.OllamaURL = def.OllamaURL
+	}
+	if strings.TrimSpace(cfg.OllamaModel) == "" {
+		cfg.OllamaModel = def.OllamaModel
+	}
+	if strings.TrimSpace(cfg.CFPlannerModel) == "" {
+		cfg.CFPlannerModel = def.CFPlannerModel
+	}
+	if cfg.PTTPostRollMs <= 0 {
+		cfg.PTTPostRollMs = def.PTTPostRollMs
+	}
+	if cfg.TakeoverPxDelta <= 0 {
+		cfg.TakeoverPxDelta = def.TakeoverPxDelta
+	}
+
+	return cfg, nil
+}
+
+// Save writes the configuration to disk with restrictive user permissions.
+func Save(cfg Config, customPath string) (string, error) {
+	cfgPath := customPath
+	if strings.TrimSpace(cfgPath) == "" {
+		cfgPath = DefaultConfigPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		return "", err
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		return "", err
+	}
+	return cfgPath, nil
+}
+
+// HasCloudflare returns true when both AccountID (32 hex chars) and Token are configured.
+func (c Config) HasCloudflare() bool {
+	return IsValidAccountID(c.CloudflareAccountID) && strings.TrimSpace(c.CloudflareToken) != ""
+}
+
+// IsValidAccountID validates a 32-character hexadecimal Cloudflare account ID.
+func IsValidAccountID(id string) bool {
+	id = strings.TrimSpace(id)
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeDotEnv(dst map[string]string, path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:eq])
+		v := strings.TrimSpace(line[eq+1:])
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		if k != "" && v != "" {
+			dst[k] = v
+		}
+	}
+}
