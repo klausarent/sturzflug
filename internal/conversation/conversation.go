@@ -40,6 +40,11 @@ const (
 	defaultKeepRecent = 24
 	maxSummaryLines   = 12
 	maxFieldChars     = 240
+
+	// DefaultClarifyTTL bounds how long an unanswered clarifying
+	// question stays pending. Two minutes matches the reference
+	// age limit in the engine: same conversational thread.
+	DefaultClarifyTTL = 2 * time.Minute
 )
 
 // Turn is one recorded interaction.
@@ -68,18 +73,20 @@ type Goal struct {
 
 // Options configures a Store. Zero values get defaults.
 type Options struct {
-	Path       string // file path; empty = memory only
-	Enabled    bool   // false = record nothing (privacy switch)
-	MaxTurns   int    // compaction threshold
-	KeepRecent int    // turns kept verbatim after compaction
+	Path       string        // file path; empty = memory only
+	Enabled    bool          // false = record nothing (privacy switch)
+	MaxTurns   int           // compaction threshold
+	KeepRecent int           // turns kept verbatim after compaction
+	ClarifyTTL time.Duration // pending-clarification lifetime; 0 = default
 	Now        func() time.Time
 }
 
 type diskState struct {
-	Summary string   `json:"summary,omitempty"`
-	Turns   []Turn   `json:"turns,omitempty"`
-	Goals   []Goal   `json:"goals,omitempty"`
-	Scopes  []string `json:"scopes,omitempty"`
+	Summary string                 `json:"summary,omitempty"`
+	Turns   []Turn                 `json:"turns,omitempty"`
+	Goals   []Goal                 `json:"goals,omitempty"`
+	Scopes  []string               `json:"scopes,omitempty"`
+	Pending []PendingClarification `json:"pending,omitempty"`
 }
 
 // Store is a concurrency-safe conversation memory.
@@ -89,6 +96,7 @@ type Store struct {
 	summary string
 	turns   []Turn
 	goals   []Goal
+	pending []PendingClarification // at most one per scope
 }
 
 // New creates a store and loads persisted state if Path is set.
@@ -99,6 +107,9 @@ func New(opts Options) (*Store, error) {
 	}
 	if opts.KeepRecent <= 0 || opts.KeepRecent >= opts.MaxTurns {
 		opts.KeepRecent = defaultKeepRecent
+	}
+	if opts.ClarifyTTL <= 0 {
+		opts.ClarifyTTL = DefaultClarifyTTL
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -121,6 +132,14 @@ func New(opts Options) (*Store, error) {
 	s.summary = st.Summary
 	s.turns = st.Turns
 	s.goals = st.Goals
+	// A pending question only survives a restart inside its TTL;
+	// anything older is dropped, never answered against stale intent.
+	now := opts.Now()
+	for _, p := range st.Pending {
+		if now.Before(p.ExpiresAt) && len(p.Candidates) > 0 {
+			s.pending = append(s.pending, p)
+		}
+	}
 	return s, nil
 }
 
@@ -274,6 +293,7 @@ func (s *Store) Clear() error {
 	s.summary = ""
 	s.turns = nil
 	s.goals = nil
+	s.pending = nil
 	if s.opts.Path == "" {
 		return nil
 	}
@@ -417,10 +437,10 @@ func (s *Store) compactLocked() {
 }
 
 func (s *Store) saveLocked() {
-	if s.opts.Path == "" {
+	if s.opts.Path == "" || !s.opts.Enabled {
 		return
 	}
-	st := diskState{Summary: s.summary, Turns: s.turns, Goals: s.goals}
+	st := diskState{Summary: s.summary, Turns: s.turns, Goals: s.goals, Pending: s.pending}
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return

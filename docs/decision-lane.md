@@ -58,8 +58,9 @@ Modellaufruf, keine Kosten.
   Äußerungen meinen den aktuellen Faden; ältere Aktionen aus fremden
   Kontexten sollen „nochmal“ nicht kapern. Wert ist nicht gemessen.
 - Rückfrage-Ausgabe über Konsole/Overlay wie beim Confirm-Gate.
-  Kein TTS vorhanden; die Antwort kommt als nächste Äußerung
-  (App-Name allein öffnet/fokussiert die App über Tier-0).
+  Kein TTS vorhanden; die Antwort kommt als nächste Äußerung und
+  wird über den Pending-Clarification-Zustand mit der ursprünglichen
+  Absicht verbunden (siehe unten).
 
 ## Tests
 
@@ -75,19 +76,50 @@ Modellaufruf, keine Kosten.
   `GOOS=windows go vet ./...` und `GOOS=windows go build ./...`.
   Kein Windows-GUI-Echttest; der steht auf Denebola aus.
 
+## Pending-Clarification-Zustand
+
+Die Rückfrage merkt sich Absicht, Kandidaten, Frage, Scope und
+Ablaufzeit (Default 2 Minuten, `conversation_clarify_ttl_seconds`
+bzw. `STURZFLUG_CONVERSATION_CLARIFY_TTL_SECONDS`). Der Zustand liegt
+im Gesprächsgedächtnis (`internal/conversation/pending.go`, gleiche
+Datei, Scope-Trennung, Redaction, `Clear()` vergisst ihn mit), nicht
+in einer eigenen Datei: Neustart innerhalb der TTL setzt die Frage
+fort, danach wird sie verworfen statt gegen veraltete Absicht
+beantwortet. Höchstens eine offene Frage pro Scope.
+
+Die Engine prüft Pending vor jedem normalen Routing, deterministisch
+und ohne Modellaufruf:
+
+- Name („Excel“, „ich meine Excel“), Ordinal („das erste“, „zwei“,
+  „das letzte“), „das andere“ (nur bei genau zwei Kandidaten) und
+  „ja“ (nur bei einem Kandidaten) wählen aus. Daraus wird die
+  verbundene Absicht („schließ das“ + Excel = „schließ Excel“) als
+  ausführbare Entscheidung (`decision.ClarifiedDecision`): Schließen
+  geht als destruktiver Plan durchs Confirm-Gate, Öffnen/Klick/Suche
+  direkt, unbekannte Verben als Plan mit dem verbundenen Satz.
+- „nein“/„keins davon“/„abbrechen“ bricht sauber ab, nichts läuft.
+- Eine neue vollständige Äußerung („öffne Chrome“) ersetzt die
+  Frage und routet normal; eine abgelaufene Frage ebenso.
+- Kurze Nicht-Treffer („ja“ bei mehreren Kandidaten, Füller) lassen
+  die Frage offen und wiederholen sie, statt zu raten.
+- Scope-Trennung ist strikt: Eine NetCo-Frage wird nicht aus dem
+  privaten Scope beantwortet und umgekehrt.
+
+Tests: `internal/conversation/pending_test.go` (Name, Ordinale,
+ja/nein, Abbruch, Ersatz, Ablauf, Scope, Persistenz/Reload/Clear)
+und `internal/decision/clarified_test.go` (Excel/Outlook Ende-zu-Ende
+auf Logikebene, Verb-Abbildung, riskantes Ziel bleibt
+bestätigungspflichtig).
+
 ## Offen / nächste Schritte
 
-1. Pending-Clarification-Zustand: Antwort auf die Rückfrage („Excel“)
-   mit der ursprünglichen Absicht verbinden („schließ das“ → Excel
-   schließen), statt sie als frischen Befehl zu behandeln. Größter
-   Hebel, weil die Rückfrage sonst nur halb hilft.
-2. `abort_stale` im Planer verdrahten: Fingerprint vor der Ausführung
+1. `abort_stale` im Planer verdrahten: Fingerprint vor der Ausführung
    gegen den Planungs-Snapshot prüfen und bei Wechsel neu beobachten
    statt abzubrechen. Heute ist das Urteil API plus Tests; die Engine
    nutzt weiter `revalidateClickTarget`.
-3. Zielprüfung deterministisch füttern: `GoalReached` aus
+2. Zielprüfung deterministisch füttern: `GoalReached` aus
    `conversation`-Ziel plus Bildschirmzustand setzen, statt nur über
    den leeren Plan. Braucht ein Abschluss-Kriterium pro Zieltyp.
-4. Rückfrage per TTS ausgeben, sobald es eine Sprachausgabe gibt.
-5. Windows-Echttest: „schließ das“ mit zwei offenen Apps, „nochmal“
+3. Rückfrage per TTS ausgeben, sobald es eine Sprachausgabe gibt.
+4. Windows-Echttest: „schließ das“ mit zwei offenen Apps plus Antwort „Excel“, „nochmal“
    nach Suche/App/Klick, Confirm-Gate mit „Archivieren“.

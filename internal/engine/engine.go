@@ -116,12 +116,16 @@ func New(cfg config.Config) *Engine {
 	// Local conversation memory (chat/goal history). Failure to load must
 	// never block startup: fall back to a memory-only store.
 	convo, err := conversation.New(conversation.Options{
-		Path:    cfg.ConversationFilePath(),
-		Enabled: cfg.ConversationMemory,
+		Path:       cfg.ConversationFilePath(),
+		Enabled:    cfg.ConversationMemory,
+		ClarifyTTL: time.Duration(cfg.ConversationClarifyTTLSeconds) * time.Second,
 	})
 	if err != nil {
 		fmt.Printf("[KONTEXT] Gesprächsgedächtnis nicht geladen (%v) — nur Sitzung\n", err)
-		convo, _ = conversation.New(conversation.Options{Enabled: cfg.ConversationMemory})
+		convo, _ = conversation.New(conversation.Options{
+			Enabled:    cfg.ConversationMemory,
+			ClarifyTTL: time.Duration(cfg.ConversationClarifyTTLSeconds) * time.Second,
+		})
 	}
 	e.convo = convo
 	e.dryRun.Store(cfg.DryRun)
@@ -608,6 +612,31 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 		}
 	}
 
+	// 2a. Pending-Clarification: Eine offene Rückfrage wird vor allem
+	// anderen beantwortet, damit „Excel“ die ursprüngliche Absicht
+	// („schließ das“) ausführt statt als frischer Befehl die App zu
+	// öffnen. Deterministisch, kein Modellaufruf. Abbruch und
+	// Nicht-Treffer führen nichts aus; eine neue vollständige
+	// Äußerung oder eine abgelaufene Frage fällt normal durch.
+	if e.convo != nil {
+		ans := e.convo.AnswerPending(utterance, e.cfg.ConversationScope)
+		switch ans.Kind {
+		case conversation.AnswerResolved:
+			dec := decision.ClarifiedDecision(ans)
+			fmt.Printf("[RÜCKFRAGE] %q + %q -> %q\n", ans.Pending.Utterance, utterance, ans.ResolvedUtterance)
+			return dec
+		case conversation.AnswerCancelled:
+			return router.Decision{Kind: router.ActionNone, Reason: "Rückfrage abgebrochen"}
+		case conversation.AnswerUnmatched:
+			return router.Decision{
+				Kind:   router.ActionClarify,
+				Text:   ans.Pending.Question,
+				Reason: "Antwort ohne Treffer, Rückfrage wiederholt",
+			}
+		}
+		// AnswerNone/AnswerReplaced/AnswerExpired: normal weiterrouten.
+	}
+
 	// 2b. Decision-Lane / Clarification-Gate: kurze Folge-Äußerungen gegen
 	// das Gesprächsgedächtnis auflösen, ohne Modellaufruf. Mehrdeutig heißt
 	// Rückfrage statt Raten/Abbrechen; „nochmal“ wiederholt die letzte
@@ -618,6 +647,14 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 	if e.convo != nil && e.convo.Enabled() && decision.LooksLikeReference(utterance) {
 		res := e.convo.ResolveReference(utterance, e.cfg.ConversationScope, 2*time.Minute)
 		if j := decision.Judge(decision.Signals{Resolution: res}); j.Verdict == decision.Clarify {
+			// Absicht + Kandidaten merken, damit die Antwort
+			// („Excel“) mit dieser Äußerung verbunden wird.
+			e.convo.SetPending(conversation.PendingClarification{
+				Utterance:  utterance,
+				Question:   j.Question,
+				Candidates: res.Candidates,
+				Scope:      e.cfg.ConversationScope,
+			})
 			return router.Decision{
 				Kind:   router.ActionClarify,
 				Text:   j.Question,

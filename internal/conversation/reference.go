@@ -21,20 +21,32 @@ const (
 	ResolutionAmbiguous
 )
 
+// Candidate is one entity a clarifying question offers. It carries
+// everything needed to execute the original intent once the user picks
+// it, so the answer never has to be re-derived from history.
+type Candidate struct {
+	Name   string `json:"name"` // spoken/displayed name, e.g. "Excel"
+	Target string `json:"target,omitempty"`
+	App    string `json:"app,omitempty"`
+	URL    string `json:"url,omitempty"`
+	Query  string `json:"query,omitempty"`
+}
+
 // Resolution is the outcome of ResolveReference.
 type Resolution struct {
-	Kind     ResolutionKind
-	Target   string // resolved entity (target/app/query), when known
-	App      string
-	URL      string
-	Query    string
-	LastTurn *Turn  // turn the reference points at
-	Question string // short German clarifying question when ambiguous
+	Kind       ResolutionKind
+	Target     string // resolved entity (target/app/query), when known
+	App        string
+	URL        string
+	Query      string
+	LastTurn   *Turn       // turn the reference points at
+	Question   string      // short German clarifying question when ambiguous
+	Candidates []Candidate // offered choices when ambiguous, newest first
 }
 
 var (
-	reRepeat = regexp.MustCompile(`(?i)\b(nochmal|noch\s+einmal|das\s+gleiche|dasselbe|wiederholen|erneut)\b`)
-	reDeictic = regexp.MustCompile(`(?i)\b(das|dies|dieses|dort|dahin|da|daran|darauf|ihn|sie|es|den|die)\b`)
+	reRepeat     = regexp.MustCompile(`(?i)\b(nochmal|noch\s+einmal|das\s+gleiche|dasselbe|wiederholen|erneut)\b`)
+	reDeictic    = regexp.MustCompile(`(?i)\b(das|dies|dieses|dort|dahin|da|daran|darauf|ihn|sie|es|den|die)\b`)
 	reActionVerb = regexp.MustCompile(`(?i)\b(öffne|öffnen|mach|mache|klick|klicke|such|suche|zeig|zeige|schließ|schließe|starte|spiel|spiele|weiter|mach\s+weiter)\b`)
 )
 
@@ -109,16 +121,21 @@ func (s *Store) ResolveReference(utterance, scope string, maxAge time.Duration) 
 		}
 	default:
 		names := make([]string, 0, len(candidates))
+		offered := make([]Candidate, 0, len(candidates))
 		for _, c := range candidates {
 			name := c.Target
 			if name == "" {
 				name = c.App
 			}
 			names = append(names, name)
+			offered = append(offered, Candidate{
+				Name: name, Target: c.Target, App: c.App, URL: c.URL, Query: c.Query,
+			})
 		}
 		return Resolution{
-			Kind:     ResolutionAmbiguous,
-			Question: "Meinst du " + joinGerman(names) + "?",
+			Kind:       ResolutionAmbiguous,
+			Question:   "Meinst du " + joinGerman(names) + "?",
+			Candidates: offered,
 		}
 	}
 }

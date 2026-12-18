@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -36,8 +37,8 @@ type Config struct {
 	PlannerMode       string `json:"planner_mode"`
 	LocalSelectorMode string `json:"local_selector_mode"` // "shadow" (default comparison), "active", or "off"
 	OllamaURL         string `json:"ollama_url"`
-	OllamaModel    string `json:"ollama_model"`
-	CFPlannerModel string `json:"cf_planner_model"`
+	OllamaModel       string `json:"ollama_model"`
+	CFPlannerModel    string `json:"cf_planner_model"`
 
 	// Execution & UX
 	WakeMode        bool   `json:"wake_mode"` // true = hands-free wake word ("Luno"), false = F9 PTT only
@@ -53,10 +54,11 @@ type Config struct {
 
 	// Conversation memory: local chat/goal history so follow-ups resolve
 	// against context. Stored next to config.json, never synced.
-	ConversationMemory      bool   `json:"conversation_memory"`
-	ConversationPath        string `json:"conversation_path,omitempty"`
-	ConversationBudgetChars int    `json:"conversation_budget_chars"` // hard prompt cap
-	ConversationScope       string `json:"conversation_scope"`        // "private" default; keeps work/private apart
+	ConversationMemory            bool   `json:"conversation_memory"`
+	ConversationPath              string `json:"conversation_path,omitempty"`
+	ConversationBudgetChars       int    `json:"conversation_budget_chars"`        // hard prompt cap
+	ConversationScope             string `json:"conversation_scope"`               // "private" default; keeps work/private apart
+	ConversationClarifyTTLSeconds int    `json:"conversation_clarify_ttl_seconds"` // pending clarifying question lifetime
 }
 
 // Default returns sensible German-first defaults for Windows 11.
@@ -74,21 +76,22 @@ func Default() Config {
 		PlannerMode:       "auto",
 		LocalSelectorMode: "active",
 		OllamaURL:         "http://127.0.0.1:11434",
-		OllamaModel:     "qwen2.5:3b",
-		CFPlannerModel:  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-		WakeMode:        true,
-		WakeWord:        "luno",
-		DryRun:          false,
-		ShowOverlay:     true,
-		PrivacyGuard:    true,
-		SaveLastClick:   true,
-		AudioDeviceID:   -1,
-		PTTPostRollMs:   250,
-		TakeoverPxDelta: 22,
+		OllamaModel:       "qwen2.5:3b",
+		CFPlannerModel:    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		WakeMode:          true,
+		WakeWord:          "luno",
+		DryRun:            false,
+		ShowOverlay:       true,
+		PrivacyGuard:      true,
+		SaveLastClick:     true,
+		AudioDeviceID:     -1,
+		PTTPostRollMs:     250,
+		TakeoverPxDelta:   22,
 
-		ConversationMemory:      true,
-		ConversationBudgetChars: 1200,
-		ConversationScope:       "private",
+		ConversationMemory:            true,
+		ConversationBudgetChars:       1200,
+		ConversationScope:             "private",
+		ConversationClarifyTTLSeconds: 120,
 	}
 }
 
@@ -191,6 +194,11 @@ func Load(customPath string) (Config, error) {
 	if v := lookup("STURZFLUG_CONVERSATION_SCOPE"); v != "" {
 		cfg.ConversationScope = v
 	}
+	if v := lookup("STURZFLUG_CONVERSATION_CLARIFY_TTL_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.ConversationClarifyTTLSeconds = n
+		}
+	}
 
 	// Normalize empty fields back to defaults.
 	def := Default()
@@ -244,6 +252,9 @@ func Load(customPath string) (Config, error) {
 	}
 	if strings.TrimSpace(cfg.ConversationScope) == "" {
 		cfg.ConversationScope = def.ConversationScope
+	}
+	if cfg.ConversationClarifyTTLSeconds <= 0 {
+		cfg.ConversationClarifyTTLSeconds = def.ConversationClarifyTTLSeconds
 	}
 
 	return cfg, nil
