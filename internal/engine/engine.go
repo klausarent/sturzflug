@@ -577,11 +577,10 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 		d = router.ApplySearchScope(utterance, d, prev)
 	}
 
-	// 4. Context-aware Desktop-App routing: when an explicit In-App Search or an unqualified search
-	// happens inside a desktop app (Antigravity, VS Code, Explorer, Outlook, ...), hand it to the
-	// Screen-Aware UIA-DOM Planner so it can directly click visible items (e.g. chats/files/buttons)
-	// or use the app's real search box instead of blindly opening Google!
-	// Falls back to deterministic ActionInAppSearch only when planner is disabled ("off").
+	// 4. Context-aware Screen-Aware routing: when an explicit In-App Search OR an unqualified search
+	// ("such nach ...") happens inside a desktop app OR an interactive browser web app (WhatsApp, Gmail,
+	// Shopify, Notion, Slack, etc. — anything other than a blank/Google search tab), hand it to the
+	// Screen-Aware UIA-DOM Planner so it inspects the live UI before deciding between in-app search vs Google!
 	if e.stepHook == nil {
 		plannerEnabled := strings.ToLower(strings.TrimSpace(e.cfg.PlannerMode)) != "off"
 		if d.Kind == router.ActionInAppSearch && plannerEnabled {
@@ -592,7 +591,7 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 			}
 		} else if d.Kind == router.ActionOpenURL && d.SearchQuery != "" && d.SearchEngine == "" {
 			fg, _ := win32.ForegroundSnapshot()
-			if isDesktopAppForInAppSearch(fg.ProcessName, fg.Title) {
+			if isDesktopAppForInAppSearch(fg.ProcessName, fg.Title) || (plannerEnabled && isInteractiveBrowserWebApp(fg.ProcessName, fg.Title)) {
 				if plannerEnabled {
 					d = router.Decision{
 						Kind:   router.ActionNeedsPlan,
@@ -610,6 +609,28 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 		}
 	}
 	return d
+}
+
+// isInteractiveBrowserWebApp returns true when a browser is showing an active page/web app
+// (e.g. WhatsApp Web, Gmail, Shopify, Notion, ChatGPT) rather than a blank New Tab or Google search page.
+func isInteractiveBrowserWebApp(procName, title string) bool {
+	if !planner.IsBrowserProcess(procName) {
+		return false
+	}
+	t := strings.ToLower(strings.TrimSpace(title))
+	if t == "" {
+		return false
+	}
+	// Strip trailing browser suffix (" - google chrome", " - microsoft edge", etc.)
+	for _, suf := range []string{" - google chrome", " - microsoft edge", " - mozilla firefox", " - brave", " - opera", " - vivaldi"} {
+		t = strings.TrimSuffix(t, suf)
+	}
+	t = strings.TrimSpace(t)
+	if t == "" || t == "neuer tab" || t == "new tab" || t == "google" ||
+		strings.HasSuffix(t, " - google suche") || strings.HasSuffix(t, " - google search") {
+		return false
+	}
+	return true
 }
 
 // isDesktopAppForInAppSearch reports whether procName is a desktop application where an unqualified

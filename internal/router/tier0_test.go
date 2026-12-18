@@ -67,6 +67,8 @@ func TestRouteGermanTier0(t *testing.T) {
 		{"hier such nach Muse", ActionInAppSearch, ":muse"},
 		{"jetzt such nach Muse, m u s e.", ActionOpenURL, "https://www.google.de/search?q=muse"},
 		{"sucht nach dem News Chat.", ActionOpenURL, "https://www.google.de/search?q=news+chat"},
+		{"suche in WhatsApp nach meinem Chat mit Nike.", ActionNeedsPlan, ""},
+		{"such im Posteingang nach Rechnung", ActionNeedsPlan, ""},
 	}
 
 	for _, tc := range cases {

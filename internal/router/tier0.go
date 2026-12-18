@@ -191,7 +191,20 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 	// 8. Direct web search ("such mal nach Jeff Drive", "such nach Jazz auf YouTube", "such auf YouTube nach ...", "google nach ...")
 	if m := reSearch.FindStringSubmatch(norm); len(m) == 3 {
 		engine := strings.ToLower(strings.TrimSpace(m[1]))
-		query := cleanSearchQuery(m[2])
+		rawQuery := strings.TrimSpace(m[2])
+		// Never swallow "suche in <WebApp/App> nach ..." (e.g. "suche in WhatsApp nach ...", "suche in Notion nach ...")
+		// as a literal Google search query! Hand it to the Screen-Aware Planner.
+		if engine == "" {
+			lowQ := strings.ToLower(rawQuery)
+			if strings.HasPrefix(lowQ, "in ") || strings.HasPrefix(lowQ, "im ") || strings.HasPrefix(lowQ, "innerhalb von ") {
+				return Decision{
+					Kind:   ActionNeedsPlan,
+					Text:   raw,
+					Reason: "App-/WebApp-Suche -> Screen-Aware Planer",
+				}
+			}
+		}
+		query := cleanSearchQuery(rawQuery)
 		if engine == "" {
 			if em := reSearchEnd.FindStringSubmatch(query); len(em) == 3 {
 				query = cleanSearchQuery(em[1])

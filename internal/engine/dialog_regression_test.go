@@ -235,3 +235,18 @@ func TestIsUnexpectedDestructiveElement(t *testing.T) {
 		t.Error("Search Conversations is non-destructive and must be allowed")
 	}
 }
+
+func TestIsInteractiveBrowserWebApp(t *testing.T) {
+	if !isInteractiveBrowserWebApp("chrome.exe", "(2) WhatsApp - Google Chrome") {
+		t.Error("WhatsApp Web in Chrome should route unqualified searches to Screen-Aware Planner")
+	}
+	if !isInteractiveBrowserWebApp("chrome.exe", "urb.style · Bestellungen · Shopify - Google Chrome") {
+		t.Error("Shopify WebApp in Chrome should route unqualified searches to Screen-Aware Planner")
+	}
+	if isInteractiveBrowserWebApp("chrome.exe", "Neuer Tab - Google Chrome") {
+		t.Error("Blank New Tab should stay fast Tier-0 web search")
+	}
+	if isInteractiveBrowserWebApp("chrome.exe", "Wetter Berlin - Google Suche - Google Chrome") {
+		t.Error("Google search tab should stay fast Tier-0 web search")
+	}
+}
