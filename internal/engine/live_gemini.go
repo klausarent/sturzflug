@@ -508,6 +508,13 @@ func (e *Engine) executeLiveToolCall(
 		if w := liveguard.ZeroElementsWarning(len(after.idMap), after.hwnd != 0); w != "" {
 			out["warning"] = w
 		}
+		if liveguard.IsPopupCloseTarget(el.Name) && changed {
+			// Popup closed: keyboard focus is usually lost with it.
+			// Say so instead of letting the next type_text fail
+			// mysteriously (Denebola popup over the URL field).
+			out["focus_note"] = "Popup/Dialog geschlossen. Der Tastatur-Fokus ist damit meist verloren. Vor dem nächsten Tippen das Eingabefeld im frischen Snapshot per click_id erneut fokussieren; nicht behaupten, der Fokus sei noch im Feld."
+			out["next"] = out["focus_note"].(string) + " " + out["next"].(string)
+		}
 		return out
 
 	case "click_target":
@@ -627,21 +634,38 @@ func (e *Engine) executeLiveToolCall(
 			return map[string]any{"ok": true, "dry_run": true, "text": text}
 		}
 		fgBefore, _ := win32.ForegroundSnapshot()
-		if foc, ferr := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond); ferr == nil && foc.Found {
-			if foc.IsPassword {
-				return map[string]any{"ok": false, "error": "Sicherheitsstopp: Fokus liegt auf einem Passwortfeld"}
-			}
-			// Typing into a Button/Link focus is how the GSC search
-			// text vanished into the closed property list.
-			if !liveguard.EditableControlType(foc.ControlType) {
-				return map[string]any{"ok": false,
-					"error": fmt.Sprintf("Kein Eingabefeld fokussiert (Fokus: %s %q). Text wurde NICHT getippt.", uiaTypeLabel(foc.ControlType), foc.Name),
-					"next":  "observe_screen aufrufen, das Edit/Eingabefeld per click_id fokussieren, dann type_text mit replace_all=true"}
-			}
-		}
 		stateMu.Lock()
 		before := *lastScreen
 		stateMu.Unlock()
+		// Keyboard input is not a UIA invoke. The PR #5 button-focus
+		// refusal backfired in the second Denebola run: GSC menu open,
+		// caret in the search field, focused element reporting a
+		// container role — every type_text was refused and the model
+		// invented a Windows blockade. JudgeTypeText refuses only a
+		// password field or no plausible target; otherwise keys are
+		// sent and the post-type snapshot verifies arrival.
+		sig := liveguard.TypeSignals{
+			SnapshotKnown: len(before.idMap) > 0,
+			Utterance:     userUtterance,
+		}
+		for _, el := range before.idMap {
+			if liveguard.EditableControlType(el.ControlType) {
+				sig.SnapshotHasEditable = true
+				break
+			}
+		}
+		if foc, ferr := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond); ferr == nil && foc.Found {
+			sig.FocusFound = true
+			sig.FocusControlType = foc.ControlType
+			sig.FocusName = foc.Name
+			sig.FocusIsPassword = foc.IsPassword
+		}
+		judgment := liveguard.JudgeTypeText(sig)
+		if !judgment.Allowed {
+			return map[string]any{"ok": false, "verdict": "type_refused", "reason": judgment.Reason,
+				"error": judgment.Message, "next": judgment.Message}
+		}
+		enterAllowed, enterNote := liveguard.JudgePressEnter(pressEnter, userUtterance)
 		if replacePrev {
 			// Really clear the field. Backspacing only the last
 			// typed word left "Ru" standing in the field test.
@@ -653,7 +677,7 @@ func (e *Engine) executeLiveToolCall(
 		if err := win32.TypeText(text, func() bool { return ctx.Err() != nil }); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		if pressEnter && ctx.Err() == nil {
+		if enterAllowed && ctx.Err() == nil {
 			time.Sleep(30 * time.Millisecond)
 			_ = win32.PressHotkey([]string{"enter"})
 		}
@@ -663,12 +687,17 @@ func (e *Engine) executeLiveToolCall(
 		// the tool result instead of costing another model round.
 		after, changed, known := e.postActionObserve(ctx, stateMu, lastScreen, before)
 		candidates := liveguard.CandidatesFor(text, screenElementNames(after), 8)
+		visible := liveguard.TextVisibleIn(text, screenElementNames(after))
+		outcome := liveguard.TypeOutcomeMessage(text, changed, known, visible, candidates)
 		out := map[string]any{"ok": true, "typed": text, "cleared_first": replacePrev,
-			"screen_changed": changed, "element_count": len(after.idMap), "screen": after.screenCtx,
-			"candidates": candidates,
-			"next":       "Ergebnisliste im frischen Snapshot prüfen und den passenden Ergebnistext per click_id klicken; nicht den Toggle daneben"}
-		if known && !changed {
-			out["warning"] = "Bildschirm unverändert nach dem Tippen. Der Text ist vermutlich nicht im Feld angekommen (Fokus/Liste geschlossen). Eingabefeld per click_id fokussieren und mit replace_all=true erneut tippen."
+			"keys_sent": true, "enter_pressed": enterAllowed, "sent": enterAllowed,
+			"focus_reason": judgment.Reason, "focus_note": judgment.Message,
+			"screen_changed": changed, "text_visible": visible,
+			"element_count": len(after.idMap), "screen": after.screenCtx,
+			"candidates": candidates, "outcome": outcome, "enter_note": enterNote,
+			"next": outcome + " " + enterNote}
+		if known && !changed && !visible {
+			out["warning"] = outcome
 		}
 		return out
 

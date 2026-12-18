@@ -212,6 +212,7 @@ func RunSimulated() []Result {
 	out = append(out, scenarioWorkApps()...)
 	out = append(out, scenarioMonitors()...)
 	out = append(out, scenarioDenebolaLive()...)
+	out = append(out, scenarioPropertySearchContainerFocus()...)
 	return out
 }
 
@@ -475,4 +476,48 @@ func scenarioDenebolaLive() []Result {
 	r6 := check("type-candidates", "Ergebnis-Kandidaten nach Tippen im Tool-Ergebnis",
 		len(cands) == 1 && cands[0] == "rueckenwind-eltern.de", fmt.Sprintf("%v", cands))
 	return []Result{r1, r2, r3, r4, r5, r6}
+}
+
+// Second Denebola run: GSC property menu open, caret in the search
+// field, focused UIA element reports a container/button role. The
+// PR #5 refusal made the model invent a Windows blockade. Chain:
+// toggle click -> menu open -> container focus -> type "emotional"
+// -> candidate click. Typing must be attempted and verified.
+func scenarioPropertySearchContainerFocus() []Result {
+	// Simulated menu-open tree: Edit search field + property entries.
+	tree := &Element{Name: "Search Console", Type: "Window", Children: []*Element{
+		{Name: "Property suchen", Type: "Edit"},
+		{Name: "rückenwindeltern.de", Type: "Button"},
+		{Name: "emotionaleffects.de", Type: "ListItem"},
+		{Name: "landorya.world", Type: "ListItem"},
+	}}
+	hasEditable := tree.Find("Property suchen") != nil
+	j := liveguard.JudgeTypeText(liveguard.TypeSignals{
+		FocusFound: true, FocusControlType: 50000, FocusName: "rückenwindeltern.de",
+		SnapshotKnown: true, SnapshotHasEditable: hasEditable,
+		Utterance: "Ändere mal die Property zu emotional effects.",
+	})
+	r1 := check("gsc-container-focus-types", "Container-Fokus + Suchfeld: Tasten senden statt verweigern",
+		j.Allowed && j.VerifyAfter, j.Reason+" "+j.Message)
+
+	cands := liveguard.CandidatesFor("emotional", []string{"emotionaleffects.de", "landorya.world", "rückenwindeltern.de"}, 8)
+	visible := liveguard.TextVisibleIn("emotional", []string{"emotionaleffects.de"})
+	r2 := check("gsc-type-candidate", "Tippen „emotional“ → Kandidat emotionaleffects.de klickbar",
+		len(cands) == 1 && cands[0] == "emotionaleffects.de" && visible,
+		fmt.Sprintf("cands=%v visible=%v", cands, visible))
+
+	jPw := liveguard.JudgeTypeText(liveguard.TypeSignals{
+		FocusFound: true, FocusControlType: 50004, FocusIsPassword: true,
+		SnapshotKnown: true, SnapshotHasEditable: true, Utterance: "tippe emotional",
+	})
+	r3 := check("gsc-password-still-blocked", "Passwortfeld bleibt harter Stopp",
+		!jPw.Allowed && jPw.Reason == "password_focus", jPw.Message)
+
+	enterOK, enterNote := liveguard.JudgePressEnter(true, "Schreib: Ich kann hier tippen.")
+	r4 := check("type-not-send", "Tippen in Chatbox ist kein Abschicken",
+		!enterOK && strings.Contains(enterNote, "NICHT abgeschickt"), enterNote)
+
+	r5 := check("popup-close-focus", "Popup-Schließen wird als Fokusverlust erkannt",
+		liveguard.IsPopupCloseTarget("Schließen") && !liveguard.IsPopupCloseTarget("Property suchen"), "")
+	return []Result{r1, r2, r3, r4, r5}
 }
