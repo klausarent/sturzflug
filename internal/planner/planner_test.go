@@ -126,3 +126,29 @@ func TestParseSecondClickIDStale(t *testing.T) {
 		t.Fatal("expected rejection for click_id after click_target")
 	}
 }
+
+// GSC field test: search Edit and property Button 4 px apart must be
+// distinguishable in the snapshot the model sees.
+func TestFormatScreenContextNearTargets(t *testing.T) {
+	out := FormatScreenContext("chrome.exe — Search Console", "", nil, []ScreenElement{
+		{ID: 44, Kind: "Edit", Name: "Property suchen", CenterX: 384, CenterY: 362},
+		{ID: 45, Kind: "Button", Name: "emotionaleffects.de", CenterX: 388, CenterY: 362},
+		{ID: 48, Kind: "Link", Name: "Leistung", CenterX: 384, CenterY: 638},
+	})
+	for _, want := range []string{"[44] Edit", "EINGABEFELD", "@384,362", "[45] Button", "ACHTUNG nahe Ziele"} {
+		if !contains(out, want) {
+			t.Fatalf("screen context missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func contains(s, sub string) bool {
+	return len(s) >= len(sub) && (func() bool {
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	})()
+}

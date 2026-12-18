@@ -19,6 +19,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/decision"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/journal"
+	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/loopguard"
 	"github.com/klausarent/sturzflug/internal/planner"
 	"github.com/klausarent/sturzflug/internal/privacy"
@@ -41,18 +42,19 @@ var (
 
 // Engine orchestrates real-time German voice desktop control on Windows 11.
 type Engine struct {
-	cfg      config.Config
-	capturer *win32.Capturer
-	audio    *win32.AudioRecorder
-	hooks    *win32.HookManager
-	overlay  *win32.Overlay
-	stt      *stt.Client
-	stream   *stt.StreamClient
-	grounder *grounding.Clef2Grounder
-	planner  *planner.Planner
-	selector *planner.LocalSelector
-	journal  *journal.Journal
-	convo    *conversation.Store
+	cfg       config.Config
+	capturer  *win32.Capturer
+	audio     *win32.AudioRecorder
+	hooks     *win32.HookManager
+	overlay   *win32.Overlay
+	stt       *stt.Client
+	stream    *stt.StreamClient
+	grounder  *grounding.Clef2Grounder
+	planner   *planner.Planner
+	selector  *planner.LocalSelector
+	journal   *journal.Journal
+	convo     *conversation.Store
+	liveGuard *liveguard.Guard
 
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
@@ -111,8 +113,9 @@ func New(cfg config.Config) *Engine {
 			CloudflareToken:     cfg.CloudflareToken,
 			CFModel:             cfg.CFPlannerModel,
 		}),
-		selector: planner.NewLocalSelector(cfg.OllamaURL, cfg.OllamaModel),
-		journal:  journal.New(32),
+		selector:  planner.NewLocalSelector(cfg.OllamaURL, cfg.OllamaModel),
+		journal:   journal.New(32),
+		liveGuard: liveguard.New(),
 	}
 	// Local conversation memory (chat/goal history). Failure to load must
 	// never block startup: fall back to a memory-only store.

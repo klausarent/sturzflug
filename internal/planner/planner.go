@@ -17,12 +17,12 @@ const maxPlanSteps = 5
 
 // Step is one atomic planned desktop action.
 type Step struct {
-	Op      string   `json:"op"`                // open_app, open_url, click_id, click_target, type, hotkey, scroll, sleep, reobserve
-	ID      int      `json:"id,omitempty"`      // 1-based UIA element ID from the live screen context
+	Op      string   `json:"op"`           // open_app, open_url, click_id, click_target, type, hotkey, scroll, sleep, reobserve
+	ID      int      `json:"id,omitempty"` // 1-based UIA element ID from the live screen context
 	App     string   `json:"app,omitempty"`
 	URL     string   `json:"url,omitempty"`
-	Target  string   `json:"target,omitempty"`  // concise English visual cue for Clef-2 fallback
-	Button  string   `json:"button,omitempty"`  // left, double, right
+	Target  string   `json:"target,omitempty"` // concise English visual cue for Clef-2 fallback
+	Button  string   `json:"button,omitempty"` // left, double, right
 	Text    string   `json:"text,omitempty"`
 	Keys    []string `json:"keys,omitempty"`
 	Notches int      `json:"notches,omitempty"`
@@ -31,13 +31,13 @@ type Step struct {
 
 // ScreenElement is one compact, non-sensitive UI element exposed to the Screen-Aware Planner.
 type ScreenElement struct {
-	ID          int
-	Kind        string // Button, Edit, ComboBox, Link, Tab, MenuItem
-	Name        string
+	ID           int
+	Kind         string // Button, Edit, ComboBox, Link, Tab, MenuItem
+	Name         string
 	AutomationID string
-	CenterX     int
-	CenterY     int
-	Focused     bool
+	CenterX      int
+	CenterY      int
+	Focused      bool
 }
 
 // FormatScreenContext builds a compact, token-efficient live screen summary (active window, focus,
@@ -69,7 +69,36 @@ func FormatScreenContext(activeWindow, focusedSummary string, openWindows []stri
 			if el.Focused {
 				focusTag = " [FOKUS]"
 			}
-			fmt.Fprintf(&b, "[%d] %s %q%s\n", el.ID, el.Kind, name, focusTag)
+			// Rolle + Koordinaten + Semantik: Im GSC-Feldtest lagen
+			// Suchfeld (Edit) und Property-Toggle (Button) 4 px
+			// auseinander und das Modell klickte immer den Toggle.
+			// Edit heißt ausdrücklich: hier tippen, nicht toggeln.
+			semantic := ""
+			switch el.Kind {
+			case "Edit":
+				semantic = " [EINGABEFELD: hier hineinklicken, dann type_text]"
+			case "ComboBox":
+				semantic = " [AUSWAHLFELD]"
+			}
+			fmt.Fprintf(&b, "[%d] %s %q @%d,%d%s%s\n", el.ID, el.Kind, name, el.CenterX, el.CenterY, semantic, focusTag)
+		}
+		// Nahe Ziele explizit warnen: gleicher Spot, andere Rolle.
+		for i := 0; i < len(elements); i++ {
+			for j := i + 1; j < len(elements); j++ {
+				a, c := elements[i], elements[j]
+				dx, dy := a.CenterX-c.CenterX, a.CenterY-c.CenterY
+				if dx < 0 {
+					dx = -dx
+				}
+				if dy < 0 {
+					dy = -dy
+				}
+				if dx <= 16 && dy <= 16 && a.Kind != c.Kind {
+					fmt.Fprintf(&b, "ACHTUNG nahe Ziele: [%d] %s %q und [%d] %s %q liegen fast auf demselben Punkt. Für eine Suche das Edit/Eingabefeld klicken und tippen, nicht den Button/Toggle daneben.\n",
+						a.ID, a.Kind, truncateRunes(strings.TrimSpace(a.Name), 48),
+						c.ID, c.Kind, truncateRunes(strings.TrimSpace(c.Name), 48))
+				}
+			}
 		}
 	}
 	return b.String()
