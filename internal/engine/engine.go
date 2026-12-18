@@ -16,6 +16,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/config"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/journal"
+	"github.com/klausarent/sturzflug/internal/loopguard"
 	"github.com/klausarent/sturzflug/internal/planner"
 	"github.com/klausarent/sturzflug/internal/privacy"
 	"github.com/klausarent/sturzflug/internal/router"
@@ -1364,17 +1365,40 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 	defer e.hooks.SetPlanActive(false)
 
 	var executedSummary []string
-	for pass := 0; pass < 2; pass++ {
+	guard := &loopguard.Tracker{}
+	prevFingerprint := ""
+	var lastActionAt time.Time
+	goalCheckNote := ""
+	for pass := 0; pass < loopguard.DefaultMaxPasses; pass++ {
 		if e.isStale(ep) || ctx.Err() != nil {
 			fmt.Println("[PLAN] Durch Benutzer/Barge-In abgebrochen.")
 			return nil
 		}
-
+		// Post-action settle: the snapshot for this pass must provably be
+		// taken after the last action, never from before it.
+		if !lastActionAt.IsZero() {
+			if wait := time.Until(lastActionAt.Add(150 * time.Millisecond)); wait > 0 {
+				time.Sleep(wait)
+			}
+		}
 		screen := e.capturePlannerScreenContext(ctx)
+		fingerprint := loopguard.Fingerprint(screen.screenCtx)
+		if guard.BeginPass(fingerprint) == loopguard.BudgetExhausted {
+			return fmt.Errorf("Aufgabe nach %d Durchläufen ohne Zielerreichung gestoppt (Budget)", loopguard.DefaultMaxPasses)
+		}
+		if pass > 0 {
+			if v := guard.RecordOutcome(fingerprint != prevFingerprint); v == loopguard.Stuck {
+				return fmt.Errorf("Bildschirm unverändert trotz Aktion — Schleife als festgefahren gestoppt (stuck_screen)")
+			}
+		}
+		prevFingerprint = fingerprint
 		recent := e.recentTurnsPrompt()
 		if pass > 0 && len(executedSummary) > 0 {
-			note := "Bereits ausgeführter Schritt: " + strings.Join(executedSummary, ", ") +
-				". Du siehst jetzt den aktualisierten Bildschirm — führe nur noch den fehlenden Rest aus (kein erneutes open_app/reobserve)."
+			note := "Bereits ausgeführte Schritte: " + strings.Join(executedSummary, ", ") +
+				". Du siehst jetzt den aktualisierten Bildschirm nach diesen Schritten. Prüfe, ob das Ziel des Sprachbefehls erreicht ist: Wenn ja, antworte mit []. Wenn nein, führe den nächsten einzelnen Schritt aus und ende mit reobserve, damit du das Ergebnis siehst. Ein einzelner Klick beendet eine mehrschrittige Aufgabe nicht."
+			if goalCheckNote != "" {
+				note += " " + goalCheckNote
+			}
 			if recent != "" {
 				recent += "\n" + note
 			} else {
@@ -1396,10 +1420,24 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 			return fmt.Errorf("Planung fehlgeschlagen (%s): %w", provider, err)
 		}
 		if len(steps) == 0 {
-			if pass == 0 {
+			if pass == 0 || len(executedSummary) == 0 {
 				fmt.Printf("[PLAN] Keine eindeutige Aktion für %q (%s)\n", utterance, provider)
+				return nil
 			}
+			// The model may not silently declare a multi-step task done
+			// after one click. First empty plan triggers an explicit goal
+			// check on a fresh snapshot; only the second is accepted.
+			if guard.EmptyPlanAfterAction() {
+				fmt.Println("[PLAN] Leerer Plan nach Aktion — ausdrückliche Zielprüfung statt stillem Ende")
+				goalCheckNote = "Du hast eben keinen Schritt vorgeschlagen, obwohl die Aufgabe möglicherweise nicht fertig ist. Sieh dir den Bildschirm genau an: Ist das Ziel wirklich erreicht, antworte []. Sonst mache den nächsten Schritt."
+				lastActionAt = time.Now()
+				continue
+			}
+			fmt.Println("[PLAN] Ziel nach Prüfung als erreicht akzeptiert")
 			return nil
+		}
+		if v := guard.RecordPlan(planSignature(steps)); v != loopguard.Continue {
+			return fmt.Errorf("Schleife gestoppt (%s): gleicher Plan auf gleichem Bildschirm", v)
 		}
 		fmt.Printf("[PLAN] %d Schritt(e) via %s (UIA: %d Elemente)\n", len(steps), provider, len(screen.idMap))
 
@@ -1445,8 +1483,11 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 					fmt.Printf(" (#%d %q blockiert — destruktiv)\n", st.ID, el.Name)
 					return fmt.Errorf("Sicherheitsstopp: Element #%d (%q) wirkt destruktiv und wurde nicht explizit angefordert", st.ID, el.Name)
 				}
-				cx := int(el.Bounds.Left+el.Bounds.Right) / 2
-				cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
+				cx, cy, rerr := e.revalidateClickTarget(ctx, screen.hwnd, el)
+				if rerr != nil {
+					fmt.Printf(" (#%d %q stale_context)\n", st.ID, el.Name)
+					return rerr
+				}
 				fmt.Printf(" (#%d %q -> %d,%d)\n", st.ID, el.Name, cx, cy)
 				res := grounding.GroundResult{
 					ScreenX:    cx,
@@ -1526,14 +1567,13 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 
 			case "reobserve":
 				fmt.Println(" (aktualisiere Bildschirmkontext)")
-				if pass == 0 {
-					wantReobserve = true
-				}
+				wantReobserve = true
 			default:
 				fmt.Println()
 			}
 		}
 
+		lastActionAt = time.Now()
 		if !wantReobserve {
 			return nil
 		}
@@ -1556,6 +1596,74 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		}
 	}
 	return nil
+}
+
+
+// planSignature is a compact identity of a plan for loopguard stuck detection.
+func planSignature(steps []planner.Step) string {
+	parts := make([]string, 0, len(steps))
+	for _, st := range steps {
+		switch st.Op {
+		case "click_id":
+			parts = append(parts, fmt.Sprintf("click_id(%d,%s)", st.ID, st.Button))
+		case "click_target":
+			parts = append(parts, "click_target("+st.Target+")")
+		case "open_app":
+			parts = append(parts, "open_app("+st.App+")")
+		case "open_url":
+			parts = append(parts, "open_url("+st.URL+")")
+		case "type":
+			parts = append(parts, "type("+st.Text+")")
+		case "hotkey":
+			parts = append(parts, "hotkey("+strings.Join(st.Keys, "+")+")")
+		default:
+			parts = append(parts, st.Op)
+		}
+	}
+	return strings.Join(parts, ";")
+}
+
+// revalidateClickTarget re-resolves a UIA element from an earlier snapshot
+// against a fresh snapshot right before mouse-down (Linger's stale_context
+// check, before the click instead of after). If the element moved, the new
+// center is used; if it is gone, the click is aborted instead of landing
+// on whatever now sits at the old coordinates.
+func (e *Engine) revalidateClickTarget(ctx context.Context, hwnd uintptr, el win32.UIAElement) (int, int, error) {
+	cx := int(el.Bounds.Left+el.Bounds.Right) / 2
+	cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
+	if e.dryRun.Load() || hwnd == 0 {
+		return cx, cy, nil
+	}
+	snap, err := win32.DefaultUIA().SnapshotWindow(ctx, hwnd, 200*time.Millisecond)
+	if err != nil || len(snap.Elements) == 0 {
+		// No fresh evidence either way: fall back to the snapshot center
+		// rather than blocking every click on a flaky UIA query.
+		return cx, cy, nil
+	}
+	bestDist := -1
+	bestX, bestY := cx, cy
+	for _, cand := range snap.Elements {
+		if cand.ControlType != el.ControlType || cand.IsPassword {
+			continue
+		}
+		if strings.TrimSpace(cand.Name) != strings.TrimSpace(el.Name) ||
+			strings.TrimSpace(cand.AutomationID) != strings.TrimSpace(el.AutomationID) {
+			continue
+		}
+		ccx := int(cand.Bounds.Left+cand.Bounds.Right) / 2
+		ccy := int(cand.Bounds.Top+cand.Bounds.Bottom) / 2
+		d := (ccx-cx)*(ccx-cx) + (ccy-cy)*(ccy-cy)
+		if bestDist < 0 || d < bestDist {
+			bestDist, bestX, bestY = d, ccx, ccy
+		}
+	}
+	if bestDist < 0 {
+		return 0, 0, fmt.Errorf("stale_context: Element %q ist im aktuellen Bildschirm nicht mehr vorhanden — Klick abgebrochen", el.Name)
+	}
+	if bestDist > 400*400 {
+		return 0, 0, fmt.Errorf("stale_context: Element %q ist um mehr als 400 px gewandert — Klick abgebrochen", el.Name)
+	}
+	return bestX, bestY, nil
 }
 
 // isUnexpectedDestructiveElement blocks planner click_id steps that land on destructive UI controls

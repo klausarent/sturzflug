@@ -105,3 +105,24 @@ func TestParseClickIDAndReobserve(t *testing.T) {
 		t.Fatal("expected rejection for click_id after scroll without reobserve")
 	}
 }
+
+func TestParseSecondClickIDStale(t *testing.T) {
+	// Two click_id steps in one plan: the second ID comes from a screen
+	// that no longer exists after the first click. Must be rejected so
+	// the model clicks once, reobserves, then decides again.
+	twoClicks := `[{"op":"click_id","id":4},{"op":"click_id","id":7}]`
+	if _, err := ParseAndValidatePlan(twoClicks); err == nil {
+		t.Fatal("expected rejection for second click_id without reobserve")
+	}
+	// click + reobserve is the legal loop shape.
+	clickReobs := `[{"op":"click_id","id":4},{"op":"reobserve"}]`
+	steps, err := ParseAndValidatePlan(clickReobs)
+	if err != nil || len(steps) != 2 {
+		t.Fatalf("click+reobserve must pass: %+v, err=%v", steps, err)
+	}
+	// click_target also invalidates the snapshot.
+	targetThenID := `[{"op":"click_target","target":"mine cell"},{"op":"click_id","id":2}]`
+	if _, err := ParseAndValidatePlan(targetThenID); err == nil {
+		t.Fatal("expected rejection for click_id after click_target")
+	}
+}

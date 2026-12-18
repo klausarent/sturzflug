@@ -381,8 +381,12 @@ func (e *Engine) executeLiveToolCall(
 			fmt.Printf(" (#%d %q blockiert — destruktiv)\n", id, el.Name)
 			return map[string]any{"ok": false, "error": fmt.Sprintf("Sicherheitsstopp: Element %q wirkt destruktiv und wurde nicht explizit verlangt", el.Name)}
 		}
-		cx := int(el.Bounds.Left+el.Bounds.Right) / 2
-		cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
+		cx, cy, rerr := e.revalidateClickTarget(ctx, screen.hwnd, el)
+		if rerr != nil {
+			fmt.Printf(" (#%d %q stale_context)\n", id, el.Name)
+			return map[string]any{"ok": false, "error": rerr.Error(),
+				"next": "observe_screen aufrufen und Ziel neu bestimmen"}
+		}
 		fmt.Printf(" (#%d %q -> %d,%d)\n", id, el.Name, cx, cy)
 		res := grounding.GroundResult{
 			ScreenX:    cx,
@@ -395,7 +399,12 @@ func (e *Engine) executeLiveToolCall(
 		if err := e.applyClick(ctx, ep, screen.hwnd, res, btn, nil, 0, 0, t0); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		return map[string]any{"ok": true, "clicked": el.Name, "x": cx, "y": cy}
+		// The click changed the screen: IDs from before it are stale.
+		stateMu.Lock()
+		*lastScreen = plannerScreenState{}
+		stateMu.Unlock()
+		return map[string]any{"ok": true, "clicked": el.Name, "x": cx, "y": cy,
+			"next": "observe_screen aufrufen, Ergebnis prüfen, erst dann Ziel als erreicht melden oder nächsten Schritt machen"}
 
 	case "click_target":
 		target := argString(fc.Args, "target")
@@ -409,7 +418,11 @@ func (e *Engine) executeLiveToolCall(
 		if err := e.groundAndClick(ctx, ep, target, btn, false, t0); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		return map[string]any{"ok": true, "clicked": target}
+		stateMu.Lock()
+		*lastScreen = plannerScreenState{}
+		stateMu.Unlock()
+		return map[string]any{"ok": true, "clicked": target,
+			"next": "observe_screen aufrufen, Ergebnis prüfen, erst dann Ziel als erreicht melden oder nächsten Schritt machen"}
 
 	case "open_app":
 		app := argString(fc.Args, "app")
@@ -534,7 +547,11 @@ func (e *Engine) executeLiveToolCall(
 		if err := win32.ScrollWheel(notches); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		return map[string]any{"ok": true, "notches": notches}
+		stateMu.Lock()
+		*lastScreen = plannerScreenState{}
+		stateMu.Unlock()
+		return map[string]any{"ok": true, "notches": notches,
+			"next": "observe_screen aufrufen, bevor du click_id nutzt"}
 
 	default:
 		fmt.Println(" (unbekanntes Tool)")

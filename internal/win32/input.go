@@ -100,6 +100,22 @@ func sendKeyInputs(inputs []winKeyInput) error {
 	return nil
 }
 
+
+// clickButton sends down, waits briefly, then up. Some Windows apps
+// (games, custom controls) ignore a down+up pair delivered in one
+// SendInput batch with zero dwell time.
+func clickButton(downFlag, upFlag uint32) error {
+	if err := sendMouseInputs([]winInput{
+		{kind: inputMouse, mi: mouseInput{dwFlags: downFlag}},
+	}); err != nil {
+		return err
+	}
+	time.Sleep(14 * time.Millisecond)
+	return sendMouseInputs([]winInput{
+		{kind: inputMouse, mi: mouseInput{dwFlags: upFlag}},
+	})
+}
+
 // MoveAndClick moves to physical pixel (x, y) on the virtual desktop and clicks.
 // button: "left" (default), "right", or "double".
 func MoveAndClick(x, y int, button string) error {
@@ -117,27 +133,15 @@ func MoveAndClick(x, y int, button string) error {
 
 	switch strings.ToLower(strings.TrimSpace(button)) {
 	case "right":
-		return sendMouseInputs([]winInput{
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFRightDown}},
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFRightUp}},
-		})
+		return clickButton(mouseEventFRightDown, mouseEventFRightUp)
 	case "double":
-		if err := sendMouseInputs([]winInput{
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFLeftDown}},
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFLeftUp}},
-		}); err != nil {
+		if err := clickButton(mouseEventFLeftDown, mouseEventFLeftUp); err != nil {
 			return err
 		}
 		time.Sleep(45 * time.Millisecond)
-		return sendMouseInputs([]winInput{
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFLeftDown}},
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFLeftUp}},
-		})
+		return clickButton(mouseEventFLeftDown, mouseEventFLeftUp)
 	default:
-		return sendMouseInputs([]winInput{
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFLeftDown}},
-			{kind: inputMouse, mi: mouseInput{dwFlags: mouseEventFLeftUp}},
-		})
+		return clickButton(mouseEventFLeftDown, mouseEventFLeftUp)
 	}
 }
 
