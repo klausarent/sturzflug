@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,9 @@ func TestRecordPersistReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows kennt keine Unix-Dateimodi; Go meldet dort 0666.
+	// Die 0600-Absicherung gilt auf Unix, auf Windows tragen ACLs.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("file mode = %o, want 600", info.Mode().Perm())
 	}
 
