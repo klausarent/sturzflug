@@ -650,13 +650,6 @@ func (e *Engine) runSingleStep(ctx context.Context, turnID uint64, utterance str
 
 func (e *Engine) handleWakeUtterance(ctx context.Context, utt win32.Utterance) {
 	t0 := time.Now()
-	if e.cfg.SaveLastClick {
-		wavCopy := append([]byte(nil), utt.WAV...)
-		go func() {
-			_ = os.MkdirAll("artifacts", 0o755)
-			_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), wavCopy, 0o644)
-		}()
-	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -669,7 +662,19 @@ func (e *Engine) handleWakeUtterance(ctx context.Context, utt win32.Utterance) {
 	if text == "" {
 		return
 	}
-	fmt.Printf("[GEHÖRT] %q (%.0f ms via %s | %.2fs Audio)\n", text, sttRes.LatencyMs, sttRes.Provider, utt.DurSec)
+	// Silently discard ambient room conversations that neither mention the wake word nor fall inside an active wake window.
+	wake := router.ExtractWakeCommand(text, e.cfg.WakeWord)
+	if !wake.Triggered && !e.isWakeWindowOpen() && router.RouteGerman(text, nil).Kind != router.ActionCancel {
+		return
+	}
+	if e.cfg.SaveLastClick {
+		wavCopy := append([]byte(nil), utt.WAV...)
+		go func() {
+			_ = os.MkdirAll("artifacts", 0o755)
+			_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), wavCopy, 0o644)
+		}()
+	}
+	fmt.Printf("[LUNO GEHÖRT] %q (%.0f ms via %s | %.2fs Audio)\n", text, sttRes.LatencyMs, sttRes.Provider, utt.DurSec)
 	// Pass the long-lived parent ctx so handleStreamEvent's beginTurn creates a fresh non-cancelled turn!
 	e.handleStreamEvent(ctx, stt.StreamEvent{
 		Transcript:  text,

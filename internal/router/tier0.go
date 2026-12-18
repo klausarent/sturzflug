@@ -313,7 +313,7 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 	}
 
 	words := strings.Fields(norm)
-	if len(words) <= 3 {
+	if len(words) <= 3 && !(len(words) >= 2 && startsWithActionVerb(words[0])) {
 		return Decision{
 			Kind:   ActionNone,
 			Reason: fmt.Sprintf("nicht als Befehl erkannt: %q (sag z. B. \"öffne Chrome\" oder \"klick auf ...\")", raw),
@@ -557,6 +557,15 @@ func stripLeadingFillers(norm string) string {
 		}
 	}
 	return norm
+}
+
+func startsWithActionVerb(word string) bool {
+	for _, p := range []string{"öffn", "oeffn", "open", "mach", "schreib", "klick", "such", "zeig", "geh", "wechsel", "wechsl", "schließ", "schliess", "find", "start"} {
+		if strings.HasPrefix(word, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeGermanCommand(s string) string {

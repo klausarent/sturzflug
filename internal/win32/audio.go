@@ -31,6 +31,7 @@ const (
 	vadSilenceChunks   = 11 // 11 * 40ms = 440 ms trailing silence ends a hands-free utterance
 	vadOnsetChunks     = 2  // 2 * 40ms = 80 ms speech onset debounce
 	vadMinSpeechChunks = 6  // >= 240 ms of active speech required (ignores brief keyboard taps / clicks)
+	vadWarmupChunks    = 18 // ignore first 720 ms after waveInStart (mic-init pop & noise-floor calibration)
 )
 
 // Utterance is a complete hands-free VAD speech segment ready for STT.
@@ -144,6 +145,7 @@ type AudioRecorder struct {
 
 	// Continuous hands-free VAD + realtime PCM streaming state
 	wakeVADEnabled bool
+	vadWarmupLeft  int
 	vadActive      bool
 	vadSpeechRun   int
 	vadTotalSpeech int
@@ -292,6 +294,9 @@ func (a *AudioRecorder) Start() error {
 		return fmt.Errorf("waveInStart failed: %d", code)
 	}
 
+	a.mu.Lock()
+	a.vadWarmupLeft = vadWarmupChunks
+	a.mu.Unlock()
 	a.stopCh = make(chan struct{})
 	a.doneCh = make(chan struct{})
 	a.running.Store(true)
@@ -525,47 +530,57 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 		}
 		acRMS := math.Sqrt(acSq / float64(len(samples)))
 
-		// Adaptive low-level laptop mic VAD: works down to Peak ~0.015 (RMS ~0.0035) at normal distance
-		// while still tracking ambient fan/room noise dynamically.
-		thresh := math.Max(0.0032, a.vadNoiseFloor*2.3)
-		if !a.vadActive {
-			if acRMS >= thresh {
-				a.vadSpeechRun++
-				if a.vadSpeechRun >= vadOnsetChunks {
-					a.vadActive = true
-					a.vadTotalSpeech = a.vadSpeechRun
-					a.vadSilenceRun = 0
-					a.vadBuf = make([]int16, 0, targetSampleRate*4)
-					a.vadBuf = append(a.vadBuf, a.preRoll...)
-					a.vadBuf = append(a.vadBuf, samples...)
-				}
-			} else {
-				a.vadSpeechRun = 0
-				// Slow EMA tracking of ambient room noise floor
-				a.vadNoiseFloor = a.vadNoiseFloor*0.96 + acRMS*0.04
-				if a.vadNoiseFloor < 0.0008 {
-					a.vadNoiseFloor = 0.0008
-				} else if a.vadNoiseFloor > 0.015 {
-					a.vadNoiseFloor = 0.015
-				}
+		// Calibrate noise floor silently during the first ~720 ms after waveInStart (drops mic-init click).
+		if a.vadWarmupLeft > 0 {
+			a.vadWarmupLeft--
+			a.vadNoiseFloor = a.vadNoiseFloor*0.85 + acRMS*0.15
+			if a.vadNoiseFloor < 0.001 {
+				a.vadNoiseFloor = 0.001
+			} else if a.vadNoiseFloor > 0.015 {
+				a.vadNoiseFloor = 0.015
 			}
 		} else {
-			a.vadBuf = append(a.vadBuf, samples...)
-			if acRMS < thresh*0.72 {
-				a.vadSilenceRun++
-			} else {
-				a.vadSilenceRun = 0
-				a.vadTotalSpeech++
-			}
-			if a.vadSilenceRun >= vadSilenceChunks || len(a.vadBuf) >= maxCaptureSamples {
-				if a.vadTotalSpeech >= vadMinSpeechChunks {
-					emitSamples = a.vadBuf
+			// Adaptive near-field laptop mic VAD: hears speaker at laptop (~Peak 0.020), rejects distant room chatter.
+			thresh := math.Max(0.0042, a.vadNoiseFloor*2.5)
+			if !a.vadActive {
+				if acRMS >= thresh {
+					a.vadSpeechRun++
+					if a.vadSpeechRun >= vadOnsetChunks {
+						a.vadActive = true
+						a.vadTotalSpeech = a.vadSpeechRun
+						a.vadSilenceRun = 0
+						a.vadBuf = make([]int16, 0, targetSampleRate*4)
+						a.vadBuf = append(a.vadBuf, a.preRoll...)
+						a.vadBuf = append(a.vadBuf, samples...)
+					}
+				} else {
+					a.vadSpeechRun = 0
+					// Slow EMA tracking of ambient room noise floor
+					a.vadNoiseFloor = a.vadNoiseFloor*0.96 + acRMS*0.04
+					if a.vadNoiseFloor < 0.001 {
+						a.vadNoiseFloor = 0.001
+					} else if a.vadNoiseFloor > 0.015 {
+						a.vadNoiseFloor = 0.015
+					}
 				}
-				a.vadBuf = nil
-				a.vadActive = false
-				a.vadSpeechRun = 0
-				a.vadTotalSpeech = 0
-				a.vadSilenceRun = 0
+			} else {
+				a.vadBuf = append(a.vadBuf, samples...)
+				if acRMS < thresh*0.72 {
+					a.vadSilenceRun++
+				} else {
+					a.vadSilenceRun = 0
+					a.vadTotalSpeech++
+				}
+				if a.vadSilenceRun >= vadSilenceChunks || len(a.vadBuf) >= maxCaptureSamples {
+					if a.vadTotalSpeech >= vadMinSpeechChunks {
+						emitSamples = a.vadBuf
+					}
+					a.vadBuf = nil
+					a.vadActive = false
+					a.vadSpeechRun = 0
+					a.vadTotalSpeech = 0
+					a.vadSilenceRun = 0
+				}
 			}
 		}
 	}
@@ -579,7 +594,7 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 	if len(emitSamples) >= targetSampleRate/3 { // >= 333 ms
 		HighPass85Hz(emitSamples)
 		rawPeak := PeakPCM16(emitSamples)
-		if rawPeak >= 0.006 {
+		if rawPeak >= 0.009 {
 			trimmed := TrimSilencePCM16(emitSamples, math.Min(0.012, rawPeak*0.20), targetSampleRate*120/1000)
 			if len(trimmed) >= targetSampleRate/4 {
 				emitSamples = trimmed

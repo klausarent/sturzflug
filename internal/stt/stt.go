@@ -151,8 +151,6 @@ func (c *Client) transcribeCFWhisper(ctx context.Context, wav []byte) (Result, e
 		"beam_size":                  1,
 		"vad_filter":                 true,
 		"condition_on_previous_text": false,
-		// Short neutral proper-noun hint ONLY (never full commands, otherwise Whisper hallucinates commands on noise!).
-		"initial_prompt":             "Luno, Antigravity, Chrome, Outlook, Chatbox.",
 	}
 	raw, _ := json.Marshal(payload)
 	endpoint := fmt.Sprintf(
