@@ -63,13 +63,17 @@ var knownSites = map[string]string{
 }
 
 var (
-	reDictate   = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
-	reSearch    = regexp.MustCompile(`(?i)^(?:such(?:e|en)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell|einfach)\s+)*(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
-	reSearch2   = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
-	reOpen      = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
-	reOpenAfter = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
-	reClick     = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
-	reDomain    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
+	reDictate    = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
+	reNoAction   = regexp.MustCompile(`(?i)^(?:was|wo|wer|wie|warum|wozu|welch[a-z]*)\b|\b(?:nicht|kein(?:e|en|er|em|es)?|niemals|auf\s+keinen\s+fall)\b`)
+	reInlineFix  = regexp.MustCompile(`(?i)^(.+?)\s*[,–—-]?\s+(?:nein|nee|ne)[,\s]+\s*(?:ich\s+meinte|meinte|lieber|stattdessen)\s+(.+)$`)
+	reSearch     = regexp.MustCompile(`(?i)^(?:such(?:e|en)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell|einfach)\s+)*(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
+	reSearchEnd  = regexp.MustCompile(`(?i)^(.+?)\s+(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)$`)
+	reSearch2    = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
+	reOpen       = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
+	reOpenAfter  = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
+	reClick      = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
+	reDomain     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
+	reForcedEng  = regexp.MustCompile(`(?i)\b(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\b|^google\b`)
 )
 
 // knownDirectUITargets are unambiguous German UI names allowed even without an explicit "klick auf ..." verb.
@@ -110,17 +114,61 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		return Decision{Kind: ActionUndo, Keys: []string{"ctrl", "z"}, Reason: "Tier-0 Rückgängig"}
 	}
 
-	// 2. Pure cursor clicks ("klick hier", "doppelklick hier", "rechtsklick da")
+	// 2. Dictation MUST run BEFORE negation and BEFORE multi-step splitting so
+	// "schreib Hallo und dann bis morgen" and "schreib bitte nicht antworten" stay verbatim.
+	if m := reDictate.FindStringSubmatch(raw); len(m) == 2 {
+		lowerRaw := strings.ToLower(strings.TrimSpace(raw))
+		if !strings.HasPrefix(lowerRaw, "tipp auf ") && !strings.HasPrefix(lowerRaw, "tippe auf ") &&
+			!strings.HasPrefix(lowerRaw, "tipp an ") && !strings.HasPrefix(lowerRaw, "tippe an ") &&
+			!strings.HasPrefix(lowerRaw, "tipp in ") && !strings.HasPrefix(lowerRaw, "tippe in ") {
+			txt := strings.TrimSpace(m[1])
+			if txt != "" {
+				return Decision{Kind: ActionTypeText, Text: txt, Reason: "Tier-0 Diktat"}
+			}
+		}
+	}
+
+	// 3. Inline self-repair ("öffne Chrome, nein, ich meinte Outlook") BEFORE negation guard.
+	if m := reInlineFix.FindStringSubmatch(strings.Trim(raw, ".!?,;:\"'„“")); len(m) == 3 {
+		prior := RouteGerman(strings.Trim(m[1], ", -"), matchKnownApp)
+		replacement := strings.TrimSpace(m[2])
+		if replacement != "" && !reNoAction.MatchString(replacement) {
+			if prior.Kind == ActionOpenApp {
+				if matchKnownApp != nil {
+					if app, ok := matchKnownApp(cleanArticle(strings.ToLower(replacement))); ok {
+						return Decision{Kind: ActionOpenApp, AppName: app, Reason: "Inline-Korrektur -> App"}
+					}
+				}
+				if u, ok := ResolveSpokenURL(cleanArticle(replacement)); ok {
+					return Decision{Kind: ActionOpenURL, URL: u, Reason: "Inline-Korrektur -> Webseite"}
+				}
+			}
+			if prior.Kind == ActionOpenURL {
+				if u, ok := ResolveSpokenURL(cleanArticle(replacement)); ok {
+					return Decision{Kind: ActionOpenURL, URL: u, Reason: "Inline-Korrektur -> Webseite"}
+				}
+			}
+		}
+		return Decision{Kind: ActionNone, Reason: "Inline-Korrektur unklar"}
+	}
+
+	// 4. Questions ("Was ist das da?") and Negations ("Klick nicht auf Senden", "ja nicht abschicken")
+	// MUST NEVER trigger clicks, confirmations, or input.
+	if reNoAction.MatchString(norm) {
+		return Decision{Kind: ActionNone, Reason: "Frage oder Verneinung — keine Aktion"}
+	}
+
+	// 5. Pure cursor clicks ("klick hier", "doppelklick hier", "rechtsklick da")
 	if btn, ok := IsPureCursorClickDE(norm); ok {
 		return Decision{Kind: ActionClickAt, ClickButton: btn, Reason: "Tier-0 Direktklick am Cursor"}
 	}
 
-	// 3. Common scroll & navigation / editing hotkeys
+	// 6. Common scroll & navigation / editing hotkeys
 	if d, ok := matchScrollOrHotkeyDE(norm); ok {
 		return d
 	}
 
-	// 4. Multi-step compound phrasing -> let the Planner decompose it
+	// 7. Multi-step compound phrasing -> let the Planner decompose it (only if not split by engine clauses)
 	if looksMultiStep(norm) {
 		return Decision{
 			Kind:            ActionNeedsPlan,
@@ -131,24 +179,20 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		}
 	}
 
-	// 5. Dictation ("schreib Hallo Welt", "tipp ...", NOT "tipp auf ...")
-	if m := reDictate.FindStringSubmatch(raw); len(m) == 2 {
-		lowerRaw := strings.ToLower(strings.TrimSpace(raw))
-		if !strings.HasPrefix(lowerRaw, "tipp auf ") && !strings.HasPrefix(lowerRaw, "tippe auf ") &&
-			!strings.HasPrefix(lowerRaw, "tipp an ") && !strings.HasPrefix(lowerRaw, "tippe an ") {
-			txt := strings.TrimSpace(m[1])
-			txt = strings.TrimRight(txt, ".")
-			if txt != "" {
-				return Decision{Kind: ActionTypeText, Text: txt, Reason: "Tier-0 Diktat"}
-			}
-		}
-	}
-
-	// 6. Direct web search ("such mal nach Jeff Drive", "such auf YouTube nach ...", "google nach ...")
+	// 8. Direct web search ("such mal nach Jeff Drive", "such nach Jazz auf YouTube", "such auf YouTube nach ...", "google nach ...")
 	if m := reSearch.FindStringSubmatch(norm); len(m) == 3 {
 		engine := strings.ToLower(strings.TrimSpace(m[1]))
 		query := strings.TrimSpace(m[2])
+		if engine == "" {
+			if em := reSearchEnd.FindStringSubmatch(query); len(em) == 3 {
+				query = strings.TrimSpace(em[1])
+				engine = strings.ToLower(strings.TrimSpace(em[2]))
+			}
+		}
 		if query != "" {
+			if engine == "" && strings.HasPrefix(norm, "google") {
+				engine = "google"
+			}
 			return Decision{
 				Kind:         ActionOpenURL,
 				URL:          buildSearchURL(engine, query),
@@ -245,11 +289,10 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		}
 	}
 
-	// 9. Allow unambiguous known German UI targets ("Chatbox", "Einstellungen", "Suchfeld")
-	// or explicit deictic commands ("diesen Button dort drüben") directly;
-	// NEVER blindly click garbled/unknown 1-4 word STT artifacts (e.g. "Esmecron").
+	// 9. Allow unambiguous known German UI targets ("Chatbox", "Einstellungen", "Suchfeld") directly.
+	// Require an explicit action verb (rule 8) or known target — NEVER treat bare "da" in free speech as a click!
 	cleanedNorm := cleanArticle(norm)
-	if knownDirectUITargets[cleanedNorm] || ContainsDeicticDE(raw) {
+	if knownDirectUITargets[cleanedNorm] {
 		return Decision{
 			Kind:            ActionClickTarget,
 			ClickButton:     "left",

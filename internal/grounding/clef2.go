@@ -150,7 +150,7 @@ func (g *Clef2Grounder) Ground(
 	if err != nil {
 		return GroundResult{}, fmt.Errorf("Clef-2 Stufe 1 fehlgeschlagen: %w", err)
 	}
-	if coarseChoice == "NONE" {
+	if strings.EqualFold(coarseChoice, "NONE") {
 		return GroundResult{}, fmt.Errorf("Ziel %q auf dem Bildschirm nicht gefunden (NONE)", target)
 	}
 	col, row, ok := parseCoarseCell(coarseChoice)
@@ -175,15 +175,16 @@ func (g *Clef2Grounder) Ground(
 		return GroundResult{}, err
 	}
 
-	fineChoices := make([]string, 0, fineCols*fineRows)
+	fineChoices := make([]string, 0, fineCols*fineRows+1)
 	for r := 0; r < fineRows; r++ {
 		for c := 0; c < fineCols; c++ {
 			fineChoices = append(fineChoices, fineCellLabel(c, r))
 		}
 	}
+	fineChoices = append(fineChoices, "NONE")
 
 	s2Prompt := fmt.Sprintf(
-		"Zoomed crop around region %s with a 5x5 numbered grid (1-25 left-to-right, top-to-bottom).%s Which numbered cell is the exact clickable center of: %s?",
+		"Zoomed crop around region %s with a 5x5 numbered grid (1-25 left-to-right, top-to-bottom).%s Which numbered cell is the exact clickable center of: %s? Pick NONE if the target is not visible in this crop.",
 		coarseChoice, extra, hint,
 	)
 
@@ -192,6 +193,9 @@ func (g *Clef2Grounder) Ground(
 	s2Ms := float64(time.Since(t2).Microseconds()) / 1000.0
 	if err != nil {
 		return GroundResult{}, fmt.Errorf("Clef-2 Stufe 2 (Zoom %s) fehlgeschlagen: %w", coarseChoice, err)
+	}
+	if strings.EqualFold(fineChoice, "NONE") {
+		return GroundResult{}, fmt.Errorf("Ziel %q im Detail-Ausschnitt %s nicht gefunden (NONE)", target, coarseChoice)
 	}
 
 	fCol, fRow, ok := parseFineCell(fineChoice)
@@ -285,8 +289,6 @@ func (g *Clef2Grounder) askClef(ctx context.Context, state string, imgJPEG []byt
 	if conf <= 0 {
 		if p, ok := ans.Probabilities[choice]; ok && p > 0 {
 			conf = p
-		} else {
-			conf = 0.85
 		}
 	}
 	return choice, conf, nil

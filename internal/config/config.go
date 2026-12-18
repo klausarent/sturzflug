@@ -27,9 +27,10 @@ type Config struct {
 	GrounderMaxH    int    `json:"grounder_max_h"`
 	GrounderQuality int    `json:"grounder_jpeg_quality"`
 
-	// Planner: "auto" (Ollama local if reachable, else Cloudflare LLM), "ollama", "cf-llm", or "off"
-	PlannerMode    string `json:"planner_mode"`
-	OllamaURL      string `json:"ollama_url"`
+	// Planner: "auto" (Cloudflare LLM, fallback Ollama), "ollama", "cf-llm", or "off"
+	PlannerMode       string `json:"planner_mode"`
+	LocalSelectorMode string `json:"local_selector_mode"` // "shadow" (default comparison), "active", or "off"
+	OllamaURL         string `json:"ollama_url"`
 	OllamaModel    string `json:"ollama_model"`
 	CFPlannerModel string `json:"cf_planner_model"`
 
@@ -56,8 +57,9 @@ func Default() Config {
 		GrounderMaxW:    960,
 		GrounderMaxH:    600,
 		GrounderQuality: 75,
-		PlannerMode:     "auto",
-		OllamaURL:       "http://127.0.0.1:11434",
+		PlannerMode:       "auto",
+		LocalSelectorMode: "shadow",
+		OllamaURL:         "http://127.0.0.1:11434",
 		OllamaModel:     "qwen2.5:3b",
 		CFPlannerModel:  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 		WakeMode:        true,
@@ -162,6 +164,9 @@ func Load(customPath string) (Config, error) {
 	}
 	if cfg.GrounderQuality < 40 || cfg.GrounderQuality > 95 {
 		cfg.GrounderQuality = def.GrounderQuality
+	}
+	if strings.TrimSpace(cfg.LocalSelectorMode) == "" {
+		cfg.LocalSelectorMode = def.LocalSelectorMode
 	}
 	if strings.TrimSpace(cfg.OllamaURL) == "" {
 		cfg.OllamaURL = def.OllamaURL

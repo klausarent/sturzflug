@@ -68,7 +68,7 @@ func New(opts Options) *Planner {
 }
 
 const systemPrompt = `You are the fast Windows 11 desktop action planner for Sturzflug (German voice assistant, wake word Luno).
-Return ONLY a valid JSON array of 1 to 5 steps. No markdown, no explanations.
+Return ONLY a valid JSON array of 0 to 5 steps. Return [] if the request is unclear, a pure question, or negated. No markdown, no explanations.
 Allowed ops:
 - {"op":"open_app","app":"chrome|outlook|explorer|terminal|antigravity|editor|rechner"}
 - {"op":"open_url","url":"https://..."} (use direct website URLs or https://www.google.de/search?q=... / https://www.youtube.com/results?search_query=...)
@@ -254,7 +254,8 @@ func ParseAndValidatePlan(raw string) ([]Step, error) {
 		return nil, fmt.Errorf("Plan-JSON ungültig: %w", err)
 	}
 	if len(steps) == 0 {
-		return nil, errors.New("Plan ist leer")
+		// Empty plan means the model explicitly abstained (unclear / no action).
+		return nil, nil
 	}
 	if len(steps) > maxPlanSteps {
 		return nil, fmt.Errorf("Plan überschreitet Maximum von %d Schritten (%d)", maxPlanSteps, len(steps))

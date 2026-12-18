@@ -84,14 +84,15 @@ Verwendung:
   sturzflug version              Zeigt Version und Build-Info
 
 Optionen für run:
-  --wake-word <wort> Startwort (Standard: luno)
-  --ptt              Nur Push-to-Talk (F9) statt dauerhaftem Startwort
-  --say "<text>"     Reproduzierbarer Streaming-Test (Wort für Wort, "..." = Pause)
-  --stt <provider>   STT-Provider (cf-nova3, cf-whisper, openai-compat)
-  --dry-run          Simulationsmodus (zeigt Ziele & Klicks, klickt aber nicht)
-  --no-overlay       Ohne Luno-Avatar-Overlay starten
-  --no-privacy-guard Passwortmanager-Schutz deaktivieren
-  --config <pfad>    Eigene config.json laden
+  --wake-word <wort>      Startwort (Standard: luno)
+  --ptt                   Nur Push-to-Talk (F9) statt dauerhaftem Startwort
+  --say "<text>"          Reproduzierbarer Streaming-Test (Wort für Wort, "..." = Pause)
+  --stt <provider>        STT-Provider (cf-nova3, cf-whisper, openai-compat)
+  --local-selector <mod>  Lokaler 104-ms-Qwen-Entscheider: shadow (Standard), active, off
+  --dry-run               Simulationsmodus (zeigt Ziele & Klicks, klickt aber nicht)
+  --no-overlay            Ohne Luno-Avatar-Overlay starten
+  --no-privacy-guard      Passwortmanager-Schutz deaktivieren
+  --config <pfad>         Eigene config.json laden
 `, version)
 }
 
@@ -104,6 +105,7 @@ func runAssistant(args []string) error {
 	wakeWord := fs.String("wake-word", "", "Eigenes Startwort (Standard: luno)")
 	sayScript := fs.String("say", "", "Simuliert Live-Sprache Wort für Wort (\"...\" = Satzpause)")
 	sttFlag := fs.String("stt", "", "STT-Provider überschreiben (cf-nova3, cf-whisper, openai-compat)")
+	selFlag := fs.String("local-selector", "", "Lokaler Qwen-Entscheider (shadow, active, off)")
 	cfgPath := fs.String("config", "", "Pfad zur config.json")
 	_ = fs.Parse(args)
 
@@ -128,6 +130,9 @@ func runAssistant(args []string) error {
 	}
 	if strings.TrimSpace(*sttFlag) != "" {
 		cfg.STTProvider = strings.TrimSpace(*sttFlag)
+	}
+	if strings.TrimSpace(*selFlag) != "" {
+		cfg.LocalSelectorMode = strings.TrimSpace(*selFlag)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

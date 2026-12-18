@@ -49,4 +49,23 @@ func TestCorrectionFlowDE(t *testing.T) {
 	if !ok || d3.Kind != ActionOpenURL || d3.URL != "https://www.youtube.com/results?search_query=jeff+drive" {
 		t.Fatalf("ResolveCorrection(YouTube) = (%+v, %v)", d3, ok)
 	}
+
+	// Change BOTH engine and query: "Nein, auf YouTube nach Jazz"
+	corrBoth := ParseCorrectionDE("Nein, auf YouTube nach Jazz")
+	d4, ok := ResolveCorrection(corrBoth, prev, mockKnownApp)
+	if !ok || d4.Kind != ActionOpenURL || d4.URL != "https://www.youtube.com/results?search_query=jazz" {
+		t.Fatalf("ResolveCorrection(both) = (%+v, %v)", d4, ok)
+	}
+
+	// Background speech "Auf YouTube ist viel los" must NOT trigger a correction!
+	if ParseCorrectionDE("Auf YouTube ist viel los").IsCorrection {
+		t.Fatal("background sentence must not match engine correction")
+	}
+
+	// Active search scope after visiting Amazon: "Geh zu Amazon" -> "Such mal nach Kopfhörern"
+	prevAmazon := LastActionContext{Kind: ActionOpenURL, URL: "https://www.amazon.de"}
+	s1 := ApplySearchScope("such mal nach Kopfhörern", RouteGerman("such mal nach Kopfhörern", mockKnownApp), prevAmazon)
+	if s1.SearchEngine != "amazon" || s1.URL != "https://www.amazon.de/s?k=kopfh%C3%B6rern" {
+		t.Fatalf("ApplySearchScope(amazon) = %+v", s1)
+	}
 }

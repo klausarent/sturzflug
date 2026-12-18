@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +25,15 @@ import (
 
 type pendingConfirm struct {
 	decision  router.Decision
+	utterance string
 	hwnd      uintptr
 	expiresAt time.Time
 }
+
+var (
+	reLiteralDictate = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
+	reBarePrepStart  = regexp.MustCompile(`(?i)^(?:auf|bei|in)\b`)
+)
 
 // Engine orchestrates real-time German voice desktop control on Windows 11.
 type Engine struct {
@@ -39,16 +46,19 @@ type Engine struct {
 	stream   *stt.StreamClient
 	grounder *grounding.Clef2Grounder
 	planner  *planner.Planner
+	selector *planner.LocalSelector
 	journal  *journal.Journal
 
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
 	dryRun    atomic.Bool
 
-	wakeMu             sync.Mutex
-	wakeActiveUntil    time.Time
-	streamFiredClauses int
-	streamLastSig      string
+	turnMu     sync.Mutex
+	turnCancel context.CancelFunc
+
+	wakeMu          sync.Mutex
+	wakeActiveUntil time.Time
+	streamParts     []string
 
 	ctxMu       sync.Mutex
 	lastCtx     router.LastActionContext
@@ -57,6 +67,10 @@ type Engine struct {
 
 	confirmMu sync.Mutex
 	pending   *pendingConfirm
+
+	// Optional test hooks for deterministic offline dialog & focus regression testing (nil in production).
+	stepHook        func(ctx context.Context, turnID uint64, utterance string, dec router.Decision) error
+	verifyFocusHook func(target string) bool
 }
 
 // New initializes all Sturzflug runtime subsystems.
@@ -92,13 +106,14 @@ func New(cfg config.Config) *Engine {
 			CloudflareToken:     cfg.CloudflareToken,
 			CFModel:             cfg.CFPlannerModel,
 		}),
-		journal: journal.New(32),
+		selector: planner.NewLocalSelector(cfg.OllamaURL, cfg.OllamaModel),
+		journal:  journal.New(32),
 	}
 	e.dryRun.Store(cfg.DryRun)
 	return e
 }
 
-// Run starts audio, hooks, and the native Win32 overlay until ctx is cancelled.
+// Run starts audio, hooks, live WebSocket stream, background frame cache, and Luno avatar overlay until ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
 	win32.EnablePerMonitorDPIV2()
 	defer e.capturer.Close()
@@ -108,8 +123,17 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 	defer e.audio.Stop()
 
-	// Skydive-style background screen cache: newest frame is ALWAYS ready in RAM (0 ms capture stall).
+	// Continuous HWND-bound screen frame cache so grounding has ~0 ms capture delay.
 	e.capturer.StartBackgroundLoop(ctx, 350*time.Millisecond)
+
+	// Optional async warmup of local Qwen selector (~104 ms warm decisions) if enabled.
+	if selMode := strings.ToLower(strings.TrimSpace(e.cfg.LocalSelectorMode)); selMode == "shadow" || selMode == "active" {
+		go func() {
+			if err := e.selector.Warmup(ctx); err == nil {
+				fmt.Printf("[OK] Lokaler Entscheider (%s) vorgewärmt (Modus: %s)\n", e.cfg.OllamaModel, selMode)
+			}
+		}()
+	}
 
 	useRealtimeStream := e.cfg.WakeMode && e.cfg.STTProvider == "cf-nova3" && e.cfg.HasCloudflare()
 	var streamEvents <-chan stt.StreamEvent
@@ -142,14 +166,14 @@ func (e *Engine) Run(ctx context.Context) error {
 	fmt.Printf("\n=== STURZFLUG + LUNO bereit (%s) ===\n", modeStr)
 	fmt.Printf("  Mikrofon:  %d Hz, %d Kanal/Kanäle\n", e.audio.SampleRate(), e.audio.Channels())
 	if useRealtimeStream {
-		fmt.Println("  Modus:     Skydive-Live-Stream (WebSocket interim_results — arbeitet schon WÄHREND du sprichst!)")
+		fmt.Println("  Modus:     Live-WebSocket-Stream (sammelt Segmente sauber, bereitet lokal vor, führt seriell aus)")
 	} else if e.cfg.WakeMode {
 		fmt.Printf("  Modus:     Startwort \"%s\" via %s\n", wakeLabel, e.cfg.STTProvider)
 	} else {
 		fmt.Println("  Modus:     Push-to-Talk ([F9 halten] zum Sprechen)")
 	}
-	fmt.Printf("  Grounding: Live-Frame-Cache (0 ms) + Win32 Fast-Path + Cloudflare %s\n", e.cfg.ClefModel)
-	fmt.Printf("  Planer:    %s\n", e.cfg.PlannerMode)
+	fmt.Printf("  Grounding: HWND-gebundener Frame-Cache + Win32 Fast-Path + Cloudflare %s\n", e.cfg.ClefModel)
+	fmt.Printf("  Planer:    %s | Lokaler Entscheider: %s (%s)\n", e.cfg.PlannerMode, e.cfg.LocalSelectorMode, e.cfg.OllamaModel)
 	if e.cfg.WakeMode {
 		fmt.Printf("  Startwort: \"%s\" (z. B. \"%s, öffne Chrome\" oder \"%s, klick auf die Chatbox\") | [F9] geht optional\n", wakeLabel, wakeLabel, wakeLabel)
 	}
@@ -159,6 +183,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			e.cancelActiveTurn()
 			return nil
 		case sev := <-streamEvents:
 			e.handleStreamEvent(ctx, sev)
@@ -166,34 +191,27 @@ func (e *Engine) Run(ctx context.Context) error {
 			if !e.cfg.WakeMode || useRealtimeStream {
 				continue
 			}
-			ep := e.epoch.Add(1)
-			go e.handleWakeUtterance(ctx, ep, utt)
+			go e.handleWakeUtterance(ctx, utt)
 		case ev := <-e.hooks.Events():
 			switch ev {
 			case win32.EventPTTDown:
-				// Barge-in: pressing F9 immediately cancels any running plan.
-				e.epoch.Add(1)
+				e.cancelActiveTurn()
 				e.hooks.SetPlanActive(false)
 				sid := e.audio.BeginPTT()
 				e.pttSessID.Store(sid)
 				fmt.Println("[HÖRE ZU...] (F9 halten, zum Ausführen loslassen)")
-				e.overlay.SetStatus(win32.StateListening, "HOERE ZU ...")
+				e.overlay.SetStatus(win32.StateListening, "LUNO")
 
 			case win32.EventPTTUp:
-				ep := e.epoch.Add(1)
+				turnID, turnCtx := e.beginTurn(ctx)
 				sid := e.pttSessID.Load()
-				go e.handleUtterance(ctx, ep, sid)
+				go e.handlePTTUtterance(turnCtx, turnID, sid)
 
 			case win32.EventPanicStop:
-				e.epoch.Add(1)
-				e.hooks.SetPlanActive(false)
-				e.clearPendingConfirm()
-				fmt.Println("[STOPP] Laufende Aktion sofort abgebrochen.")
-				e.overlay.SetStatus(win32.StateError, "GESTOPPT")
-				time.AfterFunc(900*time.Millisecond, e.refreshIdleHUD)
+				e.abortAll("[STOPP] Laufende Aktion sofort abgebrochen.")
 
 			case win32.EventUserTakeover:
-				e.epoch.Add(1)
+				e.cancelActiveTurn()
 				e.hooks.SetPlanActive(false)
 				fmt.Println("[ÜBERNAHME] Eigene Maus-/Tastatureingabe erkannt — Plan abgebrochen.")
 				e.refreshIdleHUD()
@@ -212,9 +230,47 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 }
 
+func (e *Engine) beginTurn(parent context.Context) (uint64, context.Context) {
+	e.turnMu.Lock()
+	defer e.turnMu.Unlock()
+	id := e.epoch.Add(1)
+	if e.turnCancel != nil {
+		e.turnCancel()
+	}
+	tCtx, cancel := context.WithCancel(parent)
+	e.turnCancel = cancel
+	return id, tCtx
+}
+
+func (e *Engine) cancelActiveTurn() {
+	e.turnMu.Lock()
+	defer e.turnMu.Unlock()
+	e.epoch.Add(1)
+	if e.turnCancel != nil {
+		e.turnCancel()
+		e.turnCancel = nil
+	}
+}
+
+func (e *Engine) abortAll(msg string) {
+	e.cancelActiveTurn()
+	e.hooks.SetPlanActive(false)
+	e.clearPendingConfirm()
+	e.closeWakeWindow()
+	e.wakeMu.Lock()
+	e.streamParts = nil
+	e.wakeMu.Unlock()
+	e.clearRecentContext()
+	if msg != "" {
+		fmt.Println(msg)
+	}
+	e.overlay.SetStatus(win32.StateError, "GESTOPPT")
+	time.AfterFunc(800*time.Millisecond, e.refreshIdleHUD)
+}
+
 func (e *Engine) refreshIdleHUD() {
 	if e.isWakeWindowOpen() {
-		e.overlay.SetStatus(win32.StateListening, "LUNO HOERT ZU")
+		e.overlay.SetStatus(win32.StateListening, "LUNO")
 		return
 	}
 	if e.dryRun.Load() {
@@ -228,7 +284,7 @@ func (e *Engine) openWakeWindow(d time.Duration) {
 	e.wakeMu.Lock()
 	e.wakeActiveUntil = time.Now().Add(d)
 	e.wakeMu.Unlock()
-	e.overlay.SetStatus(win32.StateListening, "LUNO HOERT ZU")
+	e.overlay.SetStatus(win32.StateListening, "LUNO")
 	time.AfterFunc(d+100*time.Millisecond, func() {
 		if !e.isWakeWindowOpen() {
 			e.refreshIdleHUD()
@@ -249,309 +305,301 @@ func (e *Engine) isWakeWindowOpen() bool {
 	return ok
 }
 
+func (e *Engine) isStale(ep uint64) bool {
+	return e.epoch.Load() != ep
+}
+
+// handleStreamEvent implements clean Deepgram segment accumulation:
+// 1. Interim hypotheses prepare local state / light up Luno without mutating desktop prematurely.
+// 2. Final segments (IsFinal=true) accumulate until SpeechFinal=true (handles multi-segment sentences & empty end events).
+// 3. Stopp/Abbrechen aborts immediately even mid-sentence.
+// 4. Finalized sentences run SERIALLY under one Turn ID with focus verification between steps.
 func (e *Engine) handleStreamEvent(ctx context.Context, ev stt.StreamEvent) {
-	text := strings.TrimSpace(ev.Transcript)
+	if ev.Reset {
+		e.wakeMu.Lock()
+		e.streamParts = nil
+		e.wakeMu.Unlock()
+		e.refreshIdleHUD()
+		return
+	}
 
-	// Reset per-turn clause counter once the speaker finishes a phrase (250 ms endpointing).
-	defer func() {
-		if ev.SpeechFinal {
-			e.wakeMu.Lock()
-			e.streamFiredClauses = 0
-			e.streamLastSig = ""
-			e.wakeMu.Unlock()
+	raw := strings.TrimSpace(ev.Transcript)
+
+	// Immediate Stop/Cancel works even on interim hypotheses and with or without "Luno" prefix.
+	stopCandidate := raw
+	if w := router.ExtractWakeCommand(raw, e.cfg.WakeWord); w.Triggered {
+		stopCandidate = w.Command
+	}
+	switch strings.ToLower(strings.Trim(stopCandidate, ".?!, ")) {
+	case "halt", "stop", "stopp", "abbrechen":
+		e.abortAll(fmt.Sprintf("[STREAM STOPP] %q", raw))
+		return
+	}
+
+	// Accumulate finalized segments across multi-part utterances ("+Luno, such nach roten" + "Schuhen").
+	if ev.IsFinal && raw != "" {
+		e.wakeMu.Lock()
+		e.streamParts = append(e.streamParts, raw)
+		e.wakeMu.Unlock()
+	}
+
+	// Interim events: light up Luno and perform read-only local prep only — NEVER fire premature input!
+	if !ev.SpeechFinal {
+		e.wakeMu.Lock()
+		previewParts := make([]string, 0, len(e.streamParts)+1)
+		previewParts = append(previewParts, e.streamParts...)
+		e.wakeMu.Unlock()
+		if !ev.IsFinal && raw != "" {
+			previewParts = append(previewParts, raw)
 		}
-	}()
-
-	if text == "" {
+		preview := strings.TrimSpace(strings.Join(previewParts, " "))
+		if preview != "" {
+			if router.ExtractWakeCommand(preview, e.cfg.WakeWord).Triggered || e.isWakeWindowOpen() {
+				e.overlay.SetStatus(win32.StateListening, "LUNO")
+			}
+		}
 		return
 	}
 
-	// Mid-speech instant cancel/barge-in ("stopp", "abbrechen", "halt") works even without repeating "Luno".
-	low := strings.ToLower(strings.Trim(text, ".!?,"))
-	if low == "stopp" || low == "stop" || low == "abbrechen" || low == "halt" {
-		e.epoch.Add(1)
-		e.hooks.SetPlanActive(false)
-		e.clearPendingConfirm()
-		e.closeWakeWindow()
-		fmt.Printf("[STREAM STOPP] %q\n", text)
-		e.overlay.SetStatus(win32.StateError, "GESTOPPT")
-		time.AfterFunc(800*time.Millisecond, e.refreshIdleHUD)
+	// SpeechFinal == true: finalize the complete utterance (even if this closing event carries empty text).
+	e.wakeMu.Lock()
+	if !ev.IsFinal && raw != "" {
+		e.streamParts = append(e.streamParts, raw)
+	}
+	sentence := strings.TrimSpace(strings.Join(e.streamParts, " "))
+	e.streamParts = nil
+	e.wakeMu.Unlock()
+
+	if sentence == "" {
 		return
 	}
 
-	// Allow natural immediate corrections ("Nee JEV drive", "Lieber auf YouTube") within 25s
-	// of the previous action without forcing the user to repeat "Luno".
-	wake := router.ExtractWakeCommand(text, e.cfg.WakeWord)
+	// Check wake word, active wake window, or immediate natural correction within 25s.
+	wake := router.ExtractWakeCommand(sentence, e.cfg.WakeWord)
 	cmdText := ""
 	if wake.Triggered {
-		e.overlay.SetStatus(win32.StateListening, "LUNO")
 		if wake.Command == "" {
-			if ev.IsFinal || ev.SpeechFinal {
-				fmt.Printf("[LUNO] Hört zu — sprich direkt weiter!\n")
-				e.openWakeWindow(6 * time.Second)
-			}
+			fmt.Println("[LUNO] Hört zu — sprich direkt weiter!")
+			e.openWakeWindow(6 * time.Second)
 			return
 		}
 		cmdText = wake.Command
 	} else if e.isWakeWindowOpen() {
-		cmdText = text
-	} else if e.hasRecentContext(25*time.Second) && router.ParseCorrectionDE(text).IsCorrection {
-		// Wait for IsFinal/SpeechFinal on un-prefixed corrections so "Nee JEV drive" isn't cut at "Nee JEV".
-		if !ev.IsFinal && !ev.SpeechFinal {
-			e.overlay.SetStatus(win32.StateListening, "KORREKTUR")
-			return
-		}
-		cmdText = text
+		cmdText = sentence
+	} else if e.hasRecentContext(25*time.Second) && !reBarePrepStart.MatchString(sentence) && router.ParseCorrectionDE(sentence).IsCorrection {
+		cmdText = sentence
 	} else {
 		return
 	}
+	e.closeWakeWindow()
 
-	// Split German compound speech into sequential clauses ("öffne Chrome und dann geh zu Amazon").
-	clauses := router.SplitClausesDE(cmdText)
-	if len(clauses) == 0 {
+	turnID, turnCtx := e.beginTurn(ctx)
+	tStart := ev.ReceivedAt
+	if tStart.IsZero() {
+		tStart = time.Now()
+	}
+
+	if e.stepHook != nil {
+		// Deterministic synchronous execution in offline synctest regression tests.
+		e.executeUtteranceTurn(turnCtx, turnID, cmdText, tStart)
+		return
+	}
+	go e.executeUtteranceTurn(turnCtx, turnID, cmdText, tStart)
+}
+
+// executeUtteranceTurn executes all clauses of ONE utterance SERIALLY under one shared Turn ID.
+// A later clause NEVER cancels an earlier clause of the same turn, and stops immediately if focus/step fails.
+func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, sentence string, tStart time.Time) {
+	if e.isStale(turnID) || ctx.Err() != nil {
 		return
 	}
 
-	e.wakeMu.Lock()
-	startIdx := e.streamFiredClauses
-	e.wakeMu.Unlock()
-	if startIdx >= len(clauses) {
+	// Preserve literal dictation verbatim (including "und dann" and negative phrases).
+	if reLiteralDictate.MatchString(sentence) {
+		dec := e.routeWithContext(sentence)
+		if dec.Kind != router.ActionNone {
+			_ = e.runSingleStep(ctx, turnID, sentence, dec, tStart)
+		}
+		e.refreshIdleHUD()
 		return
 	}
 
-	// Process clauses from startIdx forward.
-	// Any clause before the last one is ALREADY complete mid-sentence -> fire immediately!
-	// The last clause fires mid-sentence if it's an unambiguous Tier-0 / click reflex, or on IsFinal/SpeechFinal.
-	for idx := startIdx; idx < len(clauses); idx++ {
-		clause := clauses[idx]
-		isLastClause := idx == len(clauses)-1
-		clauseComplete := !isLastClause || ev.IsFinal || ev.SpeechFinal
-
+	clauses := router.SplitClausesDE(sentence)
+	for i, clause := range clauses {
+		if e.isStale(turnID) || ctx.Err() != nil {
+			return
+		}
 		dec := e.routeWithContext(clause)
+
+		// Optional local 104 ms Qwen selector (shadow comparison runs async with 0 ms overhead;
+		// active mode is NEVER consulted for explicitly rejected questions, negations, or bad corrections).
+		explicitlyRejected := dec.Kind == router.ActionNone &&
+			(strings.Contains(dec.Reason, "Frage oder Verneinung") || strings.Contains(dec.Reason, "Korrektur"))
+		if !explicitlyRejected && (dec.Kind == router.ActionNone || dec.Kind == router.ActionNeedsPlan) {
+			if selDec, ok := e.consultLocalSelector(ctx, clause); ok {
+				dec = selDec
+			}
+		}
+
 		if dec.Kind == router.ActionNone {
-			if clauseComplete && isLastClause {
+			if dec.Reason != "" && dec.Reason != "leer" {
 				fmt.Printf("[LUNO] %q -> %s\n", clause, dec.Reason)
-				e.refreshIdleHUD()
 			}
 			break
 		}
 
-		canFireMidSpeech := !isLastClause
-		if isLastClause {
-			switch dec.Kind {
-			case router.ActionOpenApp, router.ActionOpenURL, router.ActionScroll, router.ActionHotkey,
-				router.ActionUndo, router.ActionClickAt, router.ActionCancel, router.ActionConfirm:
-				// Don't prematurely fire web search while user is still speaking the query!
-				if dec.SearchQuery == "" {
-					canFireMidSpeech = true
+		fgBeforeClick, _ := win32.ForegroundSnapshot()
+		if err := e.runSingleStep(ctx, turnID, clause, dec, tStart); err != nil {
+			fmt.Printf("[FEHLER] %v\n", err)
+			e.overlay.SetStatus(win32.StateError, "FEHLER")
+			time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
+			return
+		}
+		// Production & test focus gate between a click and any following clause (e.g. "klick in die Chatbox und schreib ..."):
+		if dec.Kind == router.ActionClickTarget && i+1 < len(clauses) {
+			if e.verifyFocusHook != nil {
+				if !e.verifyFocusHook(dec.VisualTarget) {
+					fmt.Printf("[FOKUS] Ziel %q nach Klick nicht bestätigt — Folgeschritte abgebrochen.\n", dec.VisualTarget)
+					break
 				}
-			case router.ActionClickTarget:
-				if len(strings.TrimSpace(dec.VisualTarget)) >= 4 {
-					canFireMidSpeech = true
+			} else if !e.dryRun.Load() {
+				time.Sleep(70 * time.Millisecond)
+				if e.isStale(turnID) || ctx.Err() != nil {
+					break
+				}
+				fgAfterClick, _ := win32.ForegroundSnapshot()
+				if fgBeforeClick.HWND != 0 && fgAfterClick.HWND != fgBeforeClick.HWND {
+					fmt.Printf("[FOKUS] Fenster wechselte nach Klick auf %q — Folgetippen abgebrochen.\n", dec.VisualTarget)
+					break
 				}
 			}
 		}
-
-		if !clauseComplete && !canFireMidSpeech {
+		// Never run extra clauses after deferring to Planner or cancelling/confirming.
+		if dec.Kind == router.ActionNeedsPlan || dec.Kind == router.ActionCancel || dec.Kind == router.ActionConfirm || dec.Destructive {
 			break
 		}
-
-		sig := fmt.Sprintf("%d:%s:%s:%s:%s:%v", idx, dec.Kind, dec.AppName, dec.URL, dec.VisualTarget, dec.Keys)
-		e.wakeMu.Lock()
-		if e.streamFiredClauses > idx || e.streamLastSig == sig {
-			e.wakeMu.Unlock()
-			continue
-		}
-		e.streamFiredClauses = idx + 1
-		e.streamLastSig = sig
-		e.wakeMu.Unlock()
-		e.closeWakeWindow()
-
-		tag := "FINAL"
-		if !ev.IsFinal && !ev.SpeechFinal {
-			tag = "LIVE-SOFORT"
-		}
-		fmt.Printf("[LUNO %s] %q -> %s\n", tag, clause, dec.Reason)
-
-		ep := e.epoch.Add(1)
-		tStart := ev.ReceivedAt
-		clauseCopy := clause
-		decCopy := dec
-		go func() {
-			if err := e.executeDecision(ctx, ep, clauseCopy, decCopy, tStart); err != nil {
-				fmt.Printf("[FEHLER] %v\n", err)
-				e.overlay.SetStatus(win32.StateError, "FEHLER")
-				time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
-				return
-			}
-			e.refreshIdleHUD()
-		}()
 	}
+	e.refreshIdleHUD()
+}
+
+func (e *Engine) consultLocalSelector(ctx context.Context, utterance string) (router.Decision, bool) {
+	mode := strings.ToLower(strings.TrimSpace(e.cfg.LocalSelectorMode))
+	if e.selector == nil || (mode != "shadow" && mode != "active") || e.stepHook != nil {
+		return router.Decision{}, false
+	}
+	fg, _ := win32.ForegroundSnapshot()
+	isBrowser := planner.IsBrowserProcess(fg.ProcessName)
+
+	// In shadow (comparison) mode, run strictly asynchronously so it adds ZERO latency to the command path!
+	if mode == "shadow" {
+		go func(u string, browser bool) {
+			sCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			defer cancel()
+			if res, err := e.selector.Classify(sCtx, u, browser); err == nil {
+				fmt.Printf("[VERGLEICH local-selector] %q -> raw=%s afterVeto=%s (%.0f ms, browser=%v)\n",
+					u, res.RawChoice, res.AfterVeto, res.LatencyMs, browser)
+			}
+		}(utterance, isBrowser)
+		return router.Decision{}, false
+	}
+
+	sCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	res, err := e.selector.Classify(sCtx, utterance, isBrowser)
+	if err != nil {
+		return router.Decision{}, false
+	}
+	fmt.Printf("[LOCAL-SELECTOR] %q -> raw=%s afterVeto=%s (%.0f ms, browser=%v)\n",
+		utterance, res.RawChoice, res.AfterVeto, res.LatencyMs, isBrowser)
+
+	// Verify active foreground window did not switch while classifying!
+	curFg, _ := win32.ForegroundSnapshot()
+	if fg.HWND != 0 && curFg.HWND != fg.HWND {
+		return router.Decision{}, false
+	}
+	if res.HasDecision {
+		return res.Decision, true
+	}
+	return router.Decision{}, false
 }
 
 func (e *Engine) routeWithContext(utterance string) router.Decision {
-	// 1. Check natural German correction against recent context ("Nee JEV drive", "Lieber auf YouTube")
-	if prev, ok := e.getRecentContext(45 * time.Second); ok {
+	// 1. Literal dictation always wins before corrections/negations.
+	if reLiteralDictate.MatchString(utterance) {
+		return router.RouteGerman(utterance, win32.MatchKnownApp)
+	}
+
+	// 2. Check natural German self-correction against confirmed recent context ("Nee JEV drive", "Lieber auf YouTube").
+	if prev, ok := e.getRecentContext(25 * time.Second); ok {
 		if corr := router.ParseCorrectionDE(utterance); corr.IsCorrection {
 			if dec, resolved := router.ResolveCorrection(corr, prev, win32.MatchKnownApp); resolved {
 				return dec
 			}
+			// Explicit correction word that couldn't be resolved -> abstain safely instead of falling through.
+			return router.Decision{Kind: router.ActionNone, Reason: "Korrektur ohne klares Ziel"}
 		}
 	}
-	return router.RouteGerman(utterance, win32.MatchKnownApp)
+
+	d := router.RouteGerman(utterance, win32.MatchKnownApp)
+
+	// 3. Apply active platform search scope ("Geh zu Amazon" -> "Such mal nach Kopfhörern" stays on Amazon for 15s).
+	if prev, ok := e.getRecentContext(15 * time.Second); ok {
+		d = router.ApplySearchScope(utterance, d, prev)
+	}
+	return d
 }
 
-func (e *Engine) recordActionContext(utterance string, dec router.Decision) {
-	e.ctxMu.Lock()
-	defer e.ctxMu.Unlock()
-	e.lastCtx = router.LastActionContext{
-		Utterance:    utterance,
-		Kind:         dec.Kind,
-		AppName:      dec.AppName,
-		URL:          dec.URL,
-		SearchEngine: dec.SearchEngine,
-		SearchQuery:  dec.SearchQuery,
-		TypedText:    dec.Text,
-		VisualTarget: dec.VisualTarget,
+func (e *Engine) runSingleStep(ctx context.Context, turnID uint64, utterance string, dec router.Decision, tStart time.Time) error {
+	if e.isStale(turnID) || ctx.Err() != nil {
+		return nil
 	}
-	e.lastCtxAt = time.Now()
-	summary := fmt.Sprintf("Nutzer: %q -> %s", utterance, dec.Reason)
-	if dec.URL != "" {
-		summary += " (" + dec.URL + ")"
-	} else if dec.AppName != "" {
-		summary += " (" + dec.AppName + ")"
-	}
-	e.recentTurns = append(e.recentTurns, summary)
-	if len(e.recentTurns) > 4 {
-		e.recentTurns = e.recentTurns[len(e.recentTurns)-4:]
-	}
-}
-
-func (e *Engine) getRecentContext(ttl time.Duration) (router.LastActionContext, bool) {
-	e.ctxMu.Lock()
-	defer e.ctxMu.Unlock()
-	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > ttl {
-		return router.LastActionContext{}, false
-	}
-	return e.lastCtx, true
-}
-
-func (e *Engine) hasRecentContext(ttl time.Duration) bool {
-	_, ok := e.getRecentContext(ttl)
-	return ok
-}
-
-func (e *Engine) recentTurnsPrompt() string {
-	e.ctxMu.Lock()
-	defer e.ctxMu.Unlock()
-	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > 60*time.Second || len(e.recentTurns) == 0 {
-		return ""
-	}
-	return strings.Join(e.recentTurns, "\n")
-}
-
-// SimulateSay feeds a scripted sentence word-by-word at ~2.5 words/s (splitting on "...")
-// into the real live streaming clause & context engine for fast reproducible testing.
-func (e *Engine) SimulateSay(ctx context.Context, script string) error {
-	win32.EnablePerMonitorDPIV2()
-	defer e.capturer.Close()
-
-	fmt.Printf("=== STURZFLUG --say Simulation (%s) ===\n", map[bool]string{true: "DRY-RUN", false: "LIVE"}[e.dryRun.Load()])
-	fmt.Printf("Skript: %q\n\n", script)
-
-	turns := strings.Split(script, "...")
-	t0 := time.Now()
-	for ti, rawTurn := range turns {
-		words := strings.Fields(strings.TrimSpace(rawTurn))
-		if len(words) == 0 {
-			continue
+	if e.stepHook != nil {
+		if err := e.stepHook(ctx, turnID, utterance, dec); err != nil {
+			return err
 		}
-		var built []string
-		for wi, w := range words {
-			built = append(built, w)
-			partial := strings.Join(built, " ")
-			isEnd := wi == len(words)-1
-			fmt.Printf("  [+%4dms] stream(final=%v): %q\n", time.Since(t0).Milliseconds(), isEnd, partial)
-			e.handleStreamEvent(ctx, stt.StreamEvent{
-				Transcript:  partial,
-				IsFinal:     isEnd,
-				SpeechFinal: isEnd,
-				Confidence:  0.98,
-				ReceivedAt:  time.Now(),
-			})
-			if !isEnd {
-				time.Sleep(380 * time.Millisecond) // ~2.6 words/s realistic speech cadence
-			}
+		if dec.Kind == router.ActionOpenApp || dec.Kind == router.ActionOpenURL ||
+			dec.Kind == router.ActionTypeText || dec.Kind == router.ActionClickTarget {
+			e.recordActionContext(utterance, dec, 0)
 		}
-		if ti < len(turns)-1 {
-			time.Sleep(550 * time.Millisecond)
-		}
+		return nil
 	}
-	time.Sleep(600 * time.Millisecond)
-	return nil
+	return e.executeDecision(ctx, turnID, utterance, dec, tStart)
 }
 
-func (e *Engine) handleWakeUtterance(ctx context.Context, ep uint64, utt win32.Utterance) {
+func (e *Engine) handleWakeUtterance(ctx context.Context, utt win32.Utterance) {
 	t0 := time.Now()
 	if e.cfg.SaveLastClick {
-		_ = os.MkdirAll("artifacts", 0o755)
-		_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), utt.WAV, 0o644)
+		wavCopy := append([]byte(nil), utt.WAV...)
+		go func() {
+			_ = os.MkdirAll("artifacts", 0o755)
+			_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), wavCopy, 0o644)
+		}()
 	}
-	if e.isStale(ep) {
+	if ctx.Err() != nil {
 		return
 	}
 
 	sttRes, err := e.stt.Transcribe(ctx, utt.WAV)
-	if err != nil {
-		return
-	}
-	if e.isStale(ep) {
+	if err != nil || ctx.Err() != nil {
 		return
 	}
 	text := strings.TrimSpace(sttRes.Text)
 	if text == "" {
 		return
 	}
-
-	wake := router.ExtractWakeCommand(text, e.cfg.WakeWord)
-	cmdText := ""
-	if wake.Triggered {
-		if wake.Command == "" {
-			fmt.Printf("[LUNO] Ich höre zu! (8 s aktiv — sag jetzt deinen Befehl) (%.0f ms | %.2fs Audio, Peak %.3f)\n",
-				sttRes.LatencyMs, utt.DurSec, utt.RawPeak)
-			e.openWakeWindow(8 * time.Second)
-			return
-		}
-		cmdText = wake.Command
-		e.closeWakeWindow()
-	} else if e.isWakeWindowOpen() {
-		cmdText = text
-		e.closeWakeWindow()
-	} else {
-		// Ambient speech without "Luno" -> stay quiet.
-		return
-	}
-
-	fmt.Printf("[LUNO GEHÖRT] %q (%.0f ms via %s | %.2fs Audio, Peak %.3f)\n",
-		cmdText, sttRes.LatencyMs, sttRes.Provider, utt.DurSec, utt.RawPeak)
-
-	dec := e.routeWithContext(cmdText)
-	if err := e.executeDecision(ctx, ep, cmdText, dec, t0); err != nil {
-		fmt.Printf("[FEHLER] %v\n", err)
-		e.overlay.SetStatus(win32.StateError, "FEHLER")
-		time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
-		return
-	}
-	e.refreshIdleHUD()
+	// Pass the long-lived parent ctx so handleStreamEvent's beginTurn creates a fresh non-cancelled turn!
+	e.handleStreamEvent(ctx, stt.StreamEvent{
+		Transcript:  text,
+		IsFinal:     true,
+		SpeechFinal: true,
+		Confidence:  0.95,
+		ReceivedAt:  t0,
+	})
 }
 
-func (e *Engine) isStale(ep uint64) bool {
-	return e.epoch.Load() != ep
-}
-
-func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint64) {
+func (e *Engine) handlePTTUtterance(ctx context.Context, turnID uint64, sessionID uint64) {
 	t0 := time.Now()
-	e.overlay.SetStatus(win32.StateWorking, "ERKENNE ...")
+	e.overlay.SetStatus(win32.StateWorking, "ERKENNE")
 
 	wav, durSec, rawPeak, err := e.audio.EndPTT(sessionID, e.cfg.PTTPostRollMs)
 	if err != nil {
@@ -560,10 +608,13 @@ func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint6
 		return
 	}
 	if e.cfg.SaveLastClick {
-		_ = os.MkdirAll("artifacts", 0o755)
-		_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), wav, 0o644)
+		wavCopy := append([]byte(nil), wav...)
+		go func() {
+			_ = os.MkdirAll("artifacts", 0o755)
+			_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), wavCopy, 0o644)
+		}()
 	}
-	if e.isStale(ep) {
+	if e.isStale(turnID) {
 		return
 	}
 
@@ -574,7 +625,7 @@ func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint6
 		time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
 		return
 	}
-	if e.isStale(ep) {
+	if e.isStale(turnID) {
 		return
 	}
 	text := strings.TrimSpace(sttRes.Text)
@@ -585,18 +636,15 @@ func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint6
 	}
 	fmt.Printf("[GEHÖRT] %q (%.0f ms via %s | %.2fs Audio, Peak %.3f)\n", text, sttRes.LatencyMs, sttRes.Provider, durSec, rawPeak)
 
-	dec := e.routeWithContext(text)
-	if err := e.executeDecision(ctx, ep, text, dec, t0); err != nil {
-		fmt.Printf("[FEHLER] %v\n", err)
-		e.overlay.SetStatus(win32.StateError, "FEHLER")
-		time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
-		return
+	// PTT bypasses wake-word requirement cleanly.
+	if w := router.ExtractWakeCommand(text, e.cfg.WakeWord); w.Triggered && w.Command != "" {
+		text = w.Command
 	}
-	e.refreshIdleHUD()
+	e.executeUtteranceTurn(ctx, turnID, text, t0)
 }
 
 func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance string, dec router.Decision, tStart time.Time) error {
-	if e.isStale(ep) {
+	if e.isStale(ep) || ctx.Err() != nil {
 		return nil
 	}
 
@@ -613,70 +661,76 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 			return nil
 		}
 		pend.decision.Destructive = false
-		return e.executeDecision(ctx, ep, utterance, pend.decision, tStart)
+		return e.executeDecision(ctx, ep, pend.utterance, pend.decision, tStart)
 	}
 	if dec.Kind == router.ActionCancel {
 		e.clearPendingConfirm()
-		e.epoch.Add(1)
+		e.cancelActiveTurn()
 		fmt.Println("[ABBRUCH] Aktion verworfen.")
 		return nil
 	}
 	if dec.Destructive && !e.dryRun.Load() {
 		fg, _ := win32.ForegroundSnapshot()
-		e.setPendingConfirm(dec, fg.HWND)
+		e.setPendingConfirm(dec, utterance, fg.HWND)
 		fmt.Printf("[BESTÄTIGUNG] Kritische Aktion (%s) — sag innerhalb von 5 s \"ja\" zum Ausführen.\n", dec.Reason)
-		e.overlay.SetStatus(win32.StateWorking, "SAG JA ZUM OK")
+		e.overlay.SetStatus(win32.StateWorking, "BESTAETIGEN")
 		return nil
 	}
 
 	switch dec.Kind {
 	case router.ActionNone:
-		if dec.Reason != "" && dec.Reason != "leer" {
-			fmt.Printf("[IGNORIEREN] %s\n", dec.Reason)
-		}
 		return nil
 
 	case router.ActionOpenApp:
-		e.recordActionContext(utterance, dec)
 		if e.dryRun.Load() {
 			fmt.Printf("[DRY-RUN] App öffnen/fokussieren: %s\n", dec.AppName)
+			e.recordActionContext(utterance, dec, 0)
 			return nil
 		}
 		msg, err := win32.OpenOrFocusApp(dec.AppName)
 		if err != nil {
 			return err
 		}
+		fg, _ := win32.ForegroundSnapshot()
+		e.recordActionContext(utterance, dec, fg.HWND)
 		e.journal.Record(msg, false)
 		fmt.Printf("[AKTION] %s (gesamt %.0f ms)\n", msg, msSince(tStart))
 		return nil
 
 	case router.ActionOpenURL:
-		e.recordActionContext(utterance, dec)
 		if e.dryRun.Load() {
 			fmt.Printf("[DRY-RUN] URL öffnen: %s\n", dec.URL)
+			e.recordActionContext(utterance, dec, 0)
 			return nil
 		}
 		if err := win32.OpenSafeURL(dec.URL); err != nil {
 			return err
 		}
+		fg, _ := win32.ForegroundSnapshot()
+		e.recordActionContext(utterance, dec, fg.HWND)
 		e.journal.Record("URL: "+dec.URL, false)
 		fmt.Printf("[AKTION] Webseite geöffnet: %s (gesamt %.0f ms)\n", dec.URL, msSince(tStart))
 		return nil
 
 	case router.ActionTypeText:
 		isReplace := strings.HasPrefix(dec.Reason, "Korrektur")
-		e.recordActionContext(utterance, dec)
+		fgBefore, _ := win32.ForegroundSnapshot()
 		if e.dryRun.Load() {
 			fmt.Printf("[DRY-RUN] Tippen: %q\n", dec.Text)
+			e.recordActionContext(utterance, dec, fgBefore.HWND)
 			return nil
 		}
+		// Only send Ctrl+Z on dictation correction if the foreground window is STILL the exact same window!
 		if isReplace {
-			_ = win32.PressHotkey([]string{"ctrl", "z"})
-			time.Sleep(40 * time.Millisecond)
+			if prev, ok := e.getRecentContext(30 * time.Second); ok && prev.WindowHWND != 0 && prev.WindowHWND == fgBefore.HWND {
+				_ = win32.PressHotkey([]string{"ctrl", "z"})
+				time.Sleep(40 * time.Millisecond)
+			}
 		}
-		if err := win32.TypeText(dec.Text, func() bool { return e.isStale(ep) }); err != nil {
+		if err := win32.TypeText(dec.Text, func() bool { return e.isStale(ep) || ctx.Err() != nil }); err != nil {
 			return err
 		}
+		e.recordActionContext(utterance, dec, fgBefore.HWND)
 		e.journal.Record("Text getippt", true)
 		fmt.Printf("[AKTION] Getippt (%d Zeichen, gesamt %.0f ms)\n", len([]rune(dec.Text)), msSince(tStart))
 		return nil
@@ -738,20 +792,26 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 		return nil
 
 	case router.ActionClickTarget:
-		e.recordActionContext(utterance, dec)
-		return e.groundAndClick(ctx, ep, dec.VisualTarget, dec.ClickButton, dec.NeedsCursorHalo, tStart)
+		if err := e.groundAndClick(ctx, ep, dec.VisualTarget, dec.ClickButton, dec.NeedsCursorHalo, tStart); err != nil {
+			return err
+		}
+		fg, _ := win32.ForegroundSnapshot()
+		e.recordActionContext(utterance, dec, fg.HWND)
+		return nil
 
 	case router.ActionNeedsPlan:
-		e.recordActionContext(utterance, dec)
-		return e.runPlannedTask(ctx, ep, dec.Text, dec.NeedsCursorHalo, tStart)
+		return e.runPlannedTask(ctx, ep, utterance, dec.NeedsCursorHalo, tStart)
 	}
 	return nil
 }
 
 func (e *Engine) groundAndClick(ctx context.Context, ep uint64, target, button string, cursorHalo bool, tStart time.Time) error {
-	e.overlay.SetStatus(win32.StateWorking, "SUCHE ZIEL ...")
+	e.overlay.SetStatus(win32.StateWorking, "SUCHE ZIEL")
 
 	fg, controls := win32.ForegroundSnapshot()
+	if fg.HWND == 0 {
+		return fmt.Errorf("kein aktives Vordergrundfenster für Klick auf %q", target)
+	}
 
 	// Stage A: Win32 Fast-Path (< 1 ms, 0 tokens, completely offline)
 	fastControls := make([]grounding.FastControl, 0, len(controls))
@@ -765,27 +825,40 @@ func (e *Engine) groundAndClick(ctx context.Context, ep uint64, target, button s
 		})
 	}
 	if res, ok := grounding.TryWin32FastMatch(target, fastControls); ok {
-		return e.applyClick(ep, fg.HWND, res, button, nil, 0, 0, tStart)
+		return e.applyClick(ctx, ep, fg.HWND, res, button, nil, 0, 0, tStart)
 	}
 
 	// Privacy Guard check BEFORE taking/uploading any screenshot to Cloudflare!
-	verdict := privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
+	if v := privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
 		ProcessName:       fg.ProcessName,
 		Title:             fg.Title,
 		HasPasswordFields: fg.HasPasswordFields,
-	})
-	if verdict.Blocked {
+	}); v.Blocked {
 		e.overlay.SetStatus(win32.StatePrivacyPaused, "PRIVAT-PAUSE")
-		fmt.Printf("[PRIVAT-SCHUTZ] %s\n", verdict.Reason)
+		fmt.Printf("[PRIVAT-SCHUTZ] %s\n", v.Reason)
 		time.AfterFunc(2000*time.Millisecond, e.refreshIdleHUD)
-		return nil
+		return fmt.Errorf("Privat-Schutz aktiv: %s", v.Reason)
 	}
 
-	frame, err := e.capturer.LatestFrame(900 * time.Millisecond)
+	// Retrieve cached frame ONLY if bound to the EXACT same foreground HWND; otherwise capture fresh.
+	frame, err := e.capturer.LatestFrameForWindow(fg.HWND, 900*time.Millisecond)
 	if err != nil {
 		return fmt.Errorf("Screenshot fehlgeschlagen: %w", err)
 	}
-	if e.isStale(ep) {
+	// Fail-closed provenance check: verify frame's captured window matches fg.HWND and passes privacy guard.
+	if frame.Window.HWND != fg.HWND {
+		return fmt.Errorf("Fenster wechselte während der Bildschirmaufnahme — Klick verworfen")
+	}
+	if v := privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
+		ProcessName:       frame.Window.ProcessName,
+		Title:             frame.Window.Title,
+		HasPasswordFields: frame.Window.HasPasswordFields,
+	}); v.Blocked {
+		e.overlay.SetStatus(win32.StatePrivacyPaused, "PRIVAT-PAUSE")
+		fmt.Printf("[PRIVAT-SCHUTZ] %s\n", v.Reason)
+		return fmt.Errorf("Privat-Schutz aktiv: %s", v.Reason)
+	}
+	if e.isStale(ep) || ctx.Err() != nil {
 		return nil
 	}
 
@@ -810,19 +883,18 @@ func (e *Engine) groundAndClick(ctx context.Context, ep uint64, target, button s
 	if err != nil {
 		return err
 	}
-	return e.applyClick(ep, fg.HWND, res, button, frame, int(frame.Bounds.Left), int(frame.Bounds.Top), tStart)
+	return e.applyClick(ctx, ep, fg.HWND, res, button, frame, int(frame.Bounds.Left), int(frame.Bounds.Top), tStart)
 }
 
-func (e *Engine) applyClick(ep uint64, expectedHWND uintptr, res grounding.GroundResult, button string, frame *win32.ScreenFrame, originX, originY int, tStart time.Time) error {
-	if e.isStale(ep) {
-		return nil
+func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr, res grounding.GroundResult, button string, frame *win32.ScreenFrame, originX, originY int, tStart time.Time) error {
+	if e.isStale(ep) || ctx.Err() != nil {
+		return fmt.Errorf("Klick abgebrochen")
 	}
 	// Verify foreground window did not switch while Clef-2 was in flight.
 	if expectedHWND != 0 {
 		curFg, _ := win32.ForegroundSnapshot()
-		if curFg.HWND != 0 && curFg.HWND != expectedHWND {
-			fmt.Println("[ABBRUCH] Aktives Fenster hat während der Zielsuche gewechselt — Klick verworfen.")
-			return nil
+		if curFg.HWND != expectedHWND {
+			return fmt.Errorf("aktives Fenster hat während der Zielsuche gewechselt — Klick verworfen")
 		}
 	}
 	if button == "" {
@@ -830,31 +902,35 @@ func (e *Engine) applyClick(ep uint64, expectedHWND uintptr, res grounding.Groun
 	}
 	e.overlay.FlashTargetRing(res.ScreenX, res.ScreenY, 450)
 
+	if e.dryRun.Load() {
+		fmt.Printf("[DRY-RUN] %s -> (%d, %d) [%s/%s | Grounding %.0f ms | Gesamt %.0f ms]\n",
+			res.Source, res.ScreenX, res.ScreenY, res.CoarseCell, res.FineCell, res.LatencyMs, msSince(tStart))
+	} else {
+		if err := win32.MoveAndClick(res.ScreenX, res.ScreenY, button); err != nil {
+			return err
+		}
+		e.journal.Record(fmt.Sprintf("Klick %q (%d,%d)", res.TargetHint, res.ScreenX, res.ScreenY), false)
+		fmt.Printf("[KLICK] %s -> (%d, %d) [%s/%s | S1:%.0fms S2:%.0fms | Gesamt %.0f ms]\n",
+			res.Source, res.ScreenX, res.ScreenY, res.CoarseCell, res.FineCell, res.Stage1Ms, res.Stage2Ms, msSince(tStart))
+	}
+
+	// Write diagnostic click proof asynchronously AFTER executing the click (0 ms critical-path cost).
 	if e.cfg.SaveLastClick && frame != nil {
 		proofPath := e.cfg.LastClickPath
 		if proofPath == "" {
 			proofPath = filepath.Join("artifacts", "last_click.png")
 		}
-		_ = grounding.SaveClickProof(frame.Image, res.ScreenX-originX, res.ScreenY-originY, proofPath)
+		imgRef := frame.Image
+		rx, ry := res.ScreenX-originX, res.ScreenY-originY
+		go func() {
+			_ = grounding.SaveClickProof(imgRef, rx, ry, proofPath)
+		}()
 	}
-
-	if e.dryRun.Load() {
-		fmt.Printf("[DRY-RUN] %s -> (%d, %d) [%s/%s | Grounding %.0f ms | Gesamt %.0f ms]\n",
-			res.Source, res.ScreenX, res.ScreenY, res.CoarseCell, res.FineCell, res.LatencyMs, msSince(tStart))
-		return nil
-	}
-
-	if err := win32.MoveAndClick(res.ScreenX, res.ScreenY, button); err != nil {
-		return err
-	}
-	e.journal.Record(fmt.Sprintf("Klick %q (%d,%d)", res.TargetHint, res.ScreenX, res.ScreenY), false)
-	fmt.Printf("[KLICK] %s -> (%d, %d) [%s/%s | S1:%.0fms S2:%.0fms | Gesamt %.0f ms]\n",
-		res.Source, res.ScreenX, res.ScreenY, res.CoarseCell, res.FineCell, res.Stage1Ms, res.Stage2Ms, msSince(tStart))
 	return nil
 }
 
 func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string, cursorHalo bool, tStart time.Time) error {
-	e.overlay.SetStatus(win32.StateWorking, "PLANE ...")
+	e.overlay.SetStatus(win32.StateWorking, "PLANE")
 	fg, _ := win32.ForegroundSnapshot()
 	activeTitle := strings.TrimSpace(fg.ProcessName + " - " + fg.Title)
 	if privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
@@ -865,9 +941,16 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		activeTitle = "[geschütztes Fenster]"
 	}
 
-	steps, provider, err := e.planner.Plan(ctx, utterance, activeTitle, e.recentTurnsPrompt())
+	// Bounded interaction budget so stale plans never execute late.
+	pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
+	steps, provider, err := e.planner.Plan(pCtx, utterance, activeTitle, e.recentTurnsPrompt())
+	pCancel()
 	if err != nil {
 		return fmt.Errorf("Planung fehlgeschlagen (%s): %w", provider, err)
+	}
+	if len(steps) == 0 {
+		fmt.Printf("[PLAN] Keine eindeutige Aktion für %q (%s)\n", utterance, provider)
+		return nil
 	}
 	fmt.Printf("[PLAN] %d Schritt(e) via %s\n", len(steps), provider)
 
@@ -875,7 +958,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 	defer e.hooks.SetPlanActive(false)
 
 	for i, st := range steps {
-		if e.isStale(ep) {
+		if e.isStale(ep) || ctx.Err() != nil {
 			fmt.Println("[PLAN] Durch Benutzer/Barge-In abgebrochen.")
 			return nil
 		}
@@ -887,19 +970,21 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 					return err
 				}
 			}
+			e.recordActionContext(utterance, router.Decision{Kind: router.ActionOpenApp, AppName: st.App, Reason: "Plan open_app"}, 0)
 		case "open_url":
 			if !e.dryRun.Load() {
 				if err := win32.OpenSafeURL(st.URL); err != nil {
 					return err
 				}
 			}
+			e.recordActionContext(utterance, router.Decision{Kind: router.ActionOpenURL, URL: st.URL, Reason: "Plan open_url"}, 0)
 		case "click_target":
 			if err := e.groundAndClick(ctx, ep, st.Target, st.Button, cursorHalo, tStart); err != nil {
 				return err
 			}
 		case "type":
 			if !e.dryRun.Load() {
-				if err := win32.TypeText(st.Text, func() bool { return e.isStale(ep) }); err != nil {
+				if err := win32.TypeText(st.Text, func() bool { return e.isStale(ep) || ctx.Err() != nil }); err != nil {
 					return err
 				}
 			}
@@ -918,7 +1003,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		case "sleep":
 			deadline := time.Now().Add(time.Duration(st.Ms) * time.Millisecond)
 			for time.Now().Before(deadline) {
-				if e.isStale(ep) {
+				if e.isStale(ep) || ctx.Err() != nil {
 					return nil
 				}
 				time.Sleep(35 * time.Millisecond)
@@ -963,11 +1048,115 @@ func (e *Engine) TestShot(ctx context.Context, target, outPath string) (groundin
 	return res, nil
 }
 
-func (e *Engine) setPendingConfirm(dec router.Decision, hwnd uintptr) {
+// SimulateSay feeds a scripted sentence word-by-word at ~2.5 words/s (splitting on "...")
+// into the real streaming segment & serial turn engine for fast reproducible testing.
+func (e *Engine) SimulateSay(ctx context.Context, script string) error {
+	win32.EnablePerMonitorDPIV2()
+	defer e.capturer.Close()
+
+	fmt.Printf("=== STURZFLUG --say Simulation (%s) ===\n", map[bool]string{true: "DRY-RUN", false: "LIVE"}[e.dryRun.Load()])
+	fmt.Printf("Skript: %q\n\n", script)
+
+	turns := strings.Split(script, "...")
+	t0 := time.Now()
+	for ti, rawTurn := range turns {
+		words := strings.Fields(strings.TrimSpace(rawTurn))
+		if len(words) == 0 {
+			continue
+		}
+		var built []string
+		for wi, w := range words {
+			built = append(built, w)
+			partial := strings.Join(built, " ")
+			isEnd := wi == len(words)-1
+			fmt.Printf("  [+%4dms] stream(final=%v): %q\n", time.Since(t0).Milliseconds(), isEnd, partial)
+			e.handleStreamEvent(ctx, stt.StreamEvent{
+				Transcript:  partial,
+				IsFinal:     isEnd,
+				SpeechFinal: isEnd,
+				Confidence:  0.98,
+				ReceivedAt:  time.Now(),
+			})
+			if !isEnd {
+				time.Sleep(380 * time.Millisecond)
+			}
+		}
+		if ti < len(turns)-1 {
+			time.Sleep(550 * time.Millisecond)
+		}
+	}
+	time.Sleep(600 * time.Millisecond)
+	return nil
+}
+
+func (e *Engine) recordActionContext(utterance string, dec router.Decision, hwnd uintptr) {
+	e.ctxMu.Lock()
+	defer e.ctxMu.Unlock()
+	e.lastCtx = router.LastActionContext{
+		Utterance:    utterance,
+		Kind:         dec.Kind,
+		AppName:      dec.AppName,
+		URL:          dec.URL,
+		SearchEngine: dec.SearchEngine,
+		SearchQuery:  dec.SearchQuery,
+		TypedText:    dec.Text,
+		VisualTarget: dec.VisualTarget,
+		WindowHWND:   hwnd,
+	}
+	e.lastCtxAt = time.Now()
+	// Keep literal dictation content out of cloud planner history for privacy.
+	if dec.Kind == router.ActionTypeText {
+		return
+	}
+	summary := fmt.Sprintf("Nutzer: %q -> %s", utterance, dec.Reason)
+	if dec.URL != "" {
+		summary += " (" + dec.URL + ")"
+	} else if dec.AppName != "" {
+		summary += " (" + dec.AppName + ")"
+	}
+	e.recentTurns = append(e.recentTurns, summary)
+	if len(e.recentTurns) > 4 {
+		e.recentTurns = e.recentTurns[len(e.recentTurns)-4:]
+	}
+}
+
+func (e *Engine) clearRecentContext() {
+	e.ctxMu.Lock()
+	defer e.ctxMu.Unlock()
+	e.lastCtx = router.LastActionContext{}
+	e.lastCtxAt = time.Time{}
+	e.recentTurns = nil
+}
+
+func (e *Engine) getRecentContext(ttl time.Duration) (router.LastActionContext, bool) {
+	e.ctxMu.Lock()
+	defer e.ctxMu.Unlock()
+	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > ttl {
+		return router.LastActionContext{}, false
+	}
+	return e.lastCtx, true
+}
+
+func (e *Engine) hasRecentContext(ttl time.Duration) bool {
+	_, ok := e.getRecentContext(ttl)
+	return ok
+}
+
+func (e *Engine) recentTurnsPrompt() string {
+	e.ctxMu.Lock()
+	defer e.ctxMu.Unlock()
+	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > 60*time.Second || len(e.recentTurns) == 0 {
+		return ""
+	}
+	return strings.Join(e.recentTurns, "\n")
+}
+
+func (e *Engine) setPendingConfirm(dec router.Decision, utterance string, hwnd uintptr) {
 	e.confirmMu.Lock()
 	defer e.confirmMu.Unlock()
 	e.pending = &pendingConfirm{
 		decision:  dec,
+		utterance: utterance,
 		hwnd:      hwnd,
 		expiresAt: time.Now().Add(5 * time.Second),
 	}

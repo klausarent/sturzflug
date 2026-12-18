@@ -344,9 +344,36 @@ func (a *AudioRecorder) BeginPTT() uint64 {
 	return a.sessionID
 }
 
-// EndPTT waits postRollMs to avoid clipping the final syllable, then finalizes ONLY if sessionID is still active.
-// Returns (wavBytes, durationSec, rawPeak, err).
+// quietPTTEnd returns true only after a strong speech signal followed by sustained quiet
+// and at least one fresh WinMM buffer after F9 release. Faint speech, stalled mic, or
+// trailing syllables keep the full configured postRollMs safety budget.
+func quietPTTEnd(pcm []int16, atRelease int) bool {
+	const block = targetSampleRate * chunkMs / 1000
+	const quietSamples = 4 * block
+	if atRelease < 0 || len(pcm)-atRelease < block || len(pcm) <= quietSamples {
+		return false
+	}
+	split := len(pcm) - quietSamples
+	return PeakPCM16(pcm[split:]) <= 0.003 && PeakPCM16(pcm[:split]) >= 0.025
+}
+
+// EndPTT treats postRollMs as an upper bound (shortening to ~80 ms on clear trailing silence)
+// and finalizes ONLY if sessionID is still active. Returns (wavBytes, durationSec, rawPeak, err).
 func (a *AudioRecorder) EndPTT(sessionID uint64, postRollMs int) ([]byte, float64, float64, error) {
+	const probeMs = 2 * chunkMs
+	if postRollMs > probeMs {
+		a.mu.Lock()
+		atRelease := len(a.captured)
+		a.mu.Unlock()
+		time.Sleep(probeMs * time.Millisecond)
+		a.mu.Lock()
+		short := a.sessionID == sessionID && quietPTTEnd(a.captured, atRelease)
+		a.mu.Unlock()
+		postRollMs -= probeMs
+		if short {
+			postRollMs = 0
+		}
+	}
 	if postRollMs > 0 {
 		time.Sleep(time.Duration(postRollMs) * time.Millisecond)
 	}

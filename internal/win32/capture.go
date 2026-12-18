@@ -57,11 +57,13 @@ type bitmapInfo struct {
 	bmiColors [1]uint32
 }
 
-// ScreenFrame holds a captured monitor image in standard RGBA together with its physical origin.
+// ScreenFrame holds a captured monitor image in standard RGBA together with its physical origin
+// and the foreground window identity captured at the exact same instant (for privacy & focus binding).
 type ScreenFrame struct {
 	Image      *image.RGBA
 	Bounds     Rect // Physical screen bounds of the captured monitor
 	DPI        uint32
+	Window     WindowIdentity
 	CapturedAt time.Time
 	CaptureMs  float64
 }
@@ -108,9 +110,12 @@ func (c *Capturer) StartBackgroundLoop(ctx context.Context, interval time.Durati
 	}()
 }
 
-// LatestFrame returns the cached frame if fresher than maxAge, else captures synchronously.
-func (c *Capturer) LatestFrame(maxAge time.Duration) (*ScreenFrame, error) {
-	if f := c.latest.Load(); f != nil && time.Since(f.CapturedAt) <= maxAge {
+// LatestFrameForWindow returns the cached frame only if fresher than maxAge AND captured
+// for the exact same foreground HWND and monitor bounds; otherwise captures a fresh bound frame.
+func (c *Capturer) LatestFrameForWindow(expectedHWND uintptr, maxAge time.Duration) (*ScreenFrame, error) {
+	curBounds, _ := ActiveMonitorBounds()
+	if f := c.latest.Load(); f != nil && time.Since(f.CapturedAt) <= maxAge &&
+		expectedHWND != 0 && f.Window.HWND == expectedHWND && f.Bounds == curBounds {
 		return f, nil
 	}
 	f, err := c.CaptureActiveMonitor()
@@ -188,10 +193,23 @@ func (c *Capturer) ensureBufferLocked(screenDC uintptr, w, h int) error {
 	return nil
 }
 
-// CaptureActiveMonitor grabs the active monitor in physical pixels into an *image.RGBA.
+// CaptureActiveMonitor grabs the active monitor in physical pixels into an *image.RGBA,
+// recording the foreground window identity right around the capture for fail-closed privacy checks.
 func (c *Capturer) CaptureActiveMonitor() (*ScreenFrame, error) {
+	fgBefore, _ := ForegroundSnapshot()
 	bounds, dpi := ActiveMonitorBounds()
-	return c.CaptureRect(bounds, dpi)
+	frame, err := c.CaptureRect(bounds, dpi)
+	if err != nil {
+		return nil, err
+	}
+	fgAfter, _ := ForegroundSnapshot()
+	if fgBefore.HWND != 0 && fgAfter.HWND != 0 && fgBefore.HWND == fgAfter.HWND {
+		frame.Window = fgAfter
+	} else {
+		// Window switched mid-capture -> leave HWND=0 so caller knows provenance is unverified.
+		frame.Window = WindowIdentity{HasPasswordFields: fgBefore.HasPasswordFields || fgAfter.HasPasswordFields}
+	}
+	return frame, nil
 }
 
 // CaptureRect grabs an arbitrary physical screen rectangle into an *image.RGBA.

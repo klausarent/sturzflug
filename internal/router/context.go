@@ -7,19 +7,21 @@ import (
 
 // Correction represents a parsed German self-correction referencing the previous action.
 type Correction struct {
-	IsCorrection  bool
-	Replacement   string // e.g. "JEV drive", "Outlook", "Hallo Klaus"
-	SwitchEngine  string // e.g. "youtube" when user says "lieber auf YouTube"
+	IsCorrection bool
+	Replacement  string // e.g. "JEV drive", "Outlook", "Hallo Klaus"
+	SwitchEngine string // e.g. "youtube" when user says "lieber auf YouTube" or "Nein, auf YouTube nach Jazz"
 }
 
 var (
-	reSwitchEngine = regexp.MustCompile(`(?i)^(?:nee|ne|nein|doch|lieber|stattdessen|nein\s+lieber|nee\s+lieber)?\s*,?\s*(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\b`)
+	// Strict full-utterance engine change: requires correction cue so "Auf YouTube ist viel los" NEVER matches!
+	reSwitchEngine = regexp.MustCompile(`(?i)^(?:nee|ne|nein|doch|lieber|stattdessen)[,\s]+(?:lieber\s+)?(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)(?:\s+nach\s+(.+))?$`)
 	reNotBut       = regexp.MustCompile(`(?i)^(?:nee|ne|nein)?\s*,?\s*nicht\s+.+?\s*,?\s*sondern\s+(.+)$`)
 	reCorrection   = regexp.MustCompile(`(?i)^(?:nee|ne|nein|doch|falsch|korrektur|ich\s+meinte|meinte|eher|lieber|stattdessen)\b[\s,.:;-]*(?:ich\s+meinte\s+|meinte\s+|lieber\s+|doch\s+|eigentlich\s+)?(.+)$`)
+	reSearchVerb   = regexp.MustCompile(`(?i)^such(?:e|en)?\s+`)
 )
 
 // ParseCorrectionDE detects natural German corrections like "Nee JEV drive", "Ich meinte Outlook",
-// "Nicht Jeff sondern Jevdrive", or "Lieber auf YouTube".
+// "Nicht Jeff sondern Jevdrive", "Lieber auf YouTube", or "Nein, auf YouTube nach Jazz".
 func ParseCorrectionDE(transcript string) Correction {
 	raw := strings.TrimSpace(transcript)
 	raw = strings.TrimRight(raw, ".!?,;:")
@@ -27,10 +29,11 @@ func ParseCorrectionDE(transcript string) Correction {
 		return Correction{}
 	}
 
-	if m := reSwitchEngine.FindStringSubmatch(raw); len(m) == 2 {
+	if m := reSwitchEngine.FindStringSubmatch(raw); len(m) == 3 {
 		return Correction{
 			IsCorrection: true,
 			SwitchEngine: strings.ToLower(strings.TrimSpace(m[1])),
+			Replacement:  strings.TrimSpace(m[2]),
 		}
 	}
 	if m := reNotBut.FindStringSubmatch(raw); len(m) == 2 {
@@ -41,16 +44,16 @@ func ParseCorrectionDE(transcript string) Correction {
 	}
 	if m := reCorrection.FindStringSubmatch(raw); len(m) == 2 {
 		rep := strings.TrimSpace(m[1])
-		// Avoid stealing pure cancel words like "nein danke"
 		low := strings.ToLower(rep)
-		if rep != "" && low != "danke" && low != "egal" && low != "lass es" && low != "vergiss es" {
+		if rep != "" && low != "danke" && low != "egal" && low != "lass es" && low != "vergiss es" &&
+			!reNoAction.MatchString(low) {
 			return Correction{IsCorrection: true, Replacement: rep}
 		}
 	}
 	return Correction{}
 }
 
-// LastActionContext captures the previous executed turn so corrections & follow-ups work seamlessly.
+// LastActionContext captures the previous confirmed action so corrections and follow-up searches work cleanly.
 type LastActionContext struct {
 	Utterance    string
 	Kind         ActionKind
@@ -60,24 +63,33 @@ type LastActionContext struct {
 	SearchQuery  string
 	TypedText    string
 	VisualTarget string
+	WindowHWND   uintptr
 }
 
-// ResolveCorrection applies a German correction ("Nee JEV drive", "Lieber auf YouTube", "Ich meinte Outlook")
-// against the previous action context in < 1 ms.
+// ResolveCorrection applies a German correction ("Nee JEV drive", "Lieber auf YouTube", "Nein, auf YouTube nach Jazz",
+// "Ich meinte Outlook") against the previous confirmed action context in < 1 ms.
 func ResolveCorrection(corr Correction, prev LastActionContext, matchKnownApp func(string) (string, bool)) (Decision, bool) {
 	if !corr.IsCorrection {
 		return Decision{}, false
 	}
 
-	// 1. Engine switch on a previous search ("Such nach X" -> "Lieber auf YouTube")
-	if corr.SwitchEngine != "" && prev.SearchQuery != "" {
-		return Decision{
-			Kind:         ActionOpenURL,
-			URL:          buildSearchURL(corr.SwitchEngine, prev.SearchQuery),
-			SearchEngine: corr.SwitchEngine,
-			SearchQuery:  prev.SearchQuery,
-			Reason:       "Korrektur -> gleiche Suche auf " + defaultEngineName(corr.SwitchEngine),
-		}, true
+	// 1. Engine switch (optionally with new query too: "Nein, auf YouTube nach Jazz" or "Lieber auf YouTube")
+	if corr.SwitchEngine != "" {
+		if rep := strings.TrimSpace(corr.Replacement); rep != "" {
+			d := RouteGerman("such auf "+corr.SwitchEngine+" nach "+rep, matchKnownApp)
+			d.Reason = "Korrektur -> Suche auf " + defaultEngineName(corr.SwitchEngine)
+			return d, true
+		}
+		if prev.SearchQuery != "" {
+			return Decision{
+				Kind:         ActionOpenURL,
+				URL:          buildSearchURL(corr.SwitchEngine, prev.SearchQuery),
+				SearchEngine: corr.SwitchEngine,
+				SearchQuery:  prev.SearchQuery,
+				Reason:       "Korrektur -> Suche auf " + defaultEngineName(corr.SwitchEngine),
+			}, true
+		}
+		return Decision{}, false
 	}
 
 	rep := strings.TrimSpace(corr.Replacement)
@@ -141,4 +153,32 @@ func ResolveCorrection(corr Correction, prev LastActionContext, matchKnownApp fu
 	}
 
 	return Decision{}, false
+}
+
+// ApplySearchScope rewrites an unqualified search ("Such mal nach Kopfhörern") to stay on the
+// recently visited/searched site (e.g. Amazon, YouTube, GitHub, Wikipedia) when within scope TTL.
+func ApplySearchScope(utterance string, d Decision, prev LastActionContext) Decision {
+	if d.Kind != ActionOpenURL || d.SearchQuery == "" || d.SearchEngine != "" {
+		return d
+	}
+	norm := normalizeGermanCommand(utterance)
+	if !reSearchVerb.MatchString(norm) || reForcedEng.MatchString(norm) {
+		return d
+	}
+	scope := prev.SearchEngine
+	if scope == "" && prev.URL != "" {
+		for _, name := range []string{"amazon", "youtube", "github", "wikipedia"} {
+			if u, ok := ResolveSpokenURL(name); ok && prev.URL == u {
+				scope = name
+				break
+			}
+		}
+	}
+	if scope == "" || scope == "google" {
+		return d
+	}
+	d.SearchEngine = scope
+	d.URL = buildSearchURL(scope, d.SearchQuery)
+	d.Reason = "Kontext-Suche (" + defaultEngineName(scope) + ")"
+	return d
 }

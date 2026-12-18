@@ -11,11 +11,13 @@ import (
 	"github.com/coder/websocket"
 )
 
-// StreamEvent represents a live partial (IsFinal=false) or finalized transcript from the WebSocket ASR stream.
+// StreamEvent represents a live partial (IsFinal=false), finalized segment (IsFinal=true),
+// utterance boundary (SpeechFinal=true), or reconnect reset (Reset=true) from WebSocket ASR.
 type StreamEvent struct {
 	Transcript  string
 	IsFinal     bool
 	SpeechFinal bool
+	Reset       bool
 	Confidence  float64
 	ReceivedAt  time.Time
 }
@@ -62,6 +64,9 @@ func (s *StreamClient) Run(ctx context.Context, pcmCh <-chan []byte) {
 		if err != nil {
 			fmt.Printf("[STREAM] Verbindung getrennt (%v) — verbinde neu...\n", err)
 		}
+		// Flush stale audio chunks and tell the engine to discard unfinished segment buffers on reconnect.
+		drainPCM(pcmCh)
+		s.pushEvent(ctx, StreamEvent{Reset: true, ReceivedAt: time.Now()})
 		select {
 		case <-ctx.Done():
 			return
@@ -171,23 +176,40 @@ func (s *StreamClient) runOnce(ctx context.Context, pcmCh <-chan []byte) error {
 				Confidence:  alt.Confidence,
 				ReceivedAt:  time.Now(),
 			}
-			select {
-			case s.events <- ev:
-			default:
-				// Drop oldest unread interim if saturated so newest always wins
-				select {
-				case <-s.events:
-				default:
-				}
-				select {
-				case s.events <- ev:
-				default:
-				}
-			}
+			s.pushEvent(subCtx, ev)
 		}
 	}()
 
 	err = <-errCh
 	subCancel()
 	return err
+}
+
+// pushEvent guarantees final/speech_final/reset events are NEVER dropped in favor of interims.
+func (s *StreamClient) pushEvent(ctx context.Context, ev StreamEvent) {
+	if ev.IsFinal || ev.SpeechFinal || ev.Reset {
+		select {
+		case s.events <- ev:
+		case <-ctx.Done():
+		}
+		return
+	}
+	// Interims are best-effort: never evict a queued final event!
+	select {
+	case s.events <- ev:
+	default:
+	}
+}
+
+func drainPCM(pcmCh <-chan []byte) {
+	for {
+		select {
+		case _, ok := <-pcmCh:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
 }
