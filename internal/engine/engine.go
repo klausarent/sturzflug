@@ -15,6 +15,7 @@ import (
 
 	"github.com/klausarent/sturzflug/internal/config"
 	"github.com/klausarent/sturzflug/internal/conversation"
+	"github.com/klausarent/sturzflug/internal/decision"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/journal"
 	"github.com/klausarent/sturzflug/internal/loopguard"
@@ -519,7 +520,7 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 			}
 		}
 		// Never run extra clauses after deferring to Planner or cancelling/confirming.
-		if dec.Kind == router.ActionNeedsPlan || dec.Kind == router.ActionCancel || dec.Kind == router.ActionConfirm || dec.Destructive {
+		if dec.Kind == router.ActionNeedsPlan || dec.Kind == router.ActionCancel || dec.Kind == router.ActionConfirm || dec.Kind == router.ActionClarify || dec.Destructive {
 			break
 		}
 	}
@@ -604,6 +605,27 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 			}
 			// Explicit correction word that couldn't be resolved -> abstain safely instead of falling through.
 			return router.Decision{Kind: router.ActionNone, Reason: "Korrektur ohne klares Ziel"}
+		}
+	}
+
+	// 2b. Decision-Lane / Clarification-Gate: kurze Folge-Äußerungen gegen
+	// das Gesprächsgedächtnis auflösen, ohne Modellaufruf. Mehrdeutig heißt
+	// Rückfrage statt Raten/Abbrechen; „nochmal“ wiederholt die letzte
+	// Aktion direkt. Eindeutige Einzelziele und alles ohne Treffer laufen
+	// unverändert weiter in den Tier-0-Router (dort bleibt z. B. Strg+Y
+	// für „nochmal“ ohne Verlauf erhalten). Die 2-Minuten-Grenze hält
+	// alte Aktionen aus fremden Kontexten heraus.
+	if e.convo != nil && e.convo.Enabled() && decision.LooksLikeReference(utterance) {
+		res := e.convo.ResolveReference(utterance, e.cfg.ConversationScope, 2*time.Minute)
+		if j := decision.Judge(decision.Signals{Resolution: res}); j.Verdict == decision.Clarify {
+			return router.Decision{
+				Kind:   router.ActionClarify,
+				Text:   j.Question,
+				Reason: "Rückfrage statt Raten (" + j.Reason + ")",
+			}
+		}
+		if dec, ok := decision.RepeatDecision(res); ok {
+			return dec
 		}
 	}
 
@@ -808,7 +830,7 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 			fmt.Println("[SICHERHEIT] Vordergrundfenster hat sich geändert — Bestätigung verworfen.")
 			return nil
 		}
-		pend.decision.Destructive = false
+		pend.decision.Confirmed = true
 		return e.executeDecision(ctx, ep, pend.utterance, pend.decision, tStart)
 	}
 	if dec.Kind == router.ActionCancel {
@@ -817,7 +839,9 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 		fmt.Println("[ABBRUCH] Aktion verworfen.")
 		return nil
 	}
-	if dec.Destructive && !e.dryRun.Load() {
+	// Decision-Lane: riskant und unbestätigt heißt erst bestätigen lassen
+	// (bestehendes 5-s-Gate, an das Vordergrund-HWND gebunden).
+	if j := decision.Judge(decision.FromDecision(dec)); j.Verdict == decision.Confirm && !e.dryRun.Load() {
 		fg, _ := win32.ForegroundSnapshot()
 		e.setPendingConfirm(dec, utterance, fg.HWND)
 		fmt.Printf("[BESTÄTIGUNG] Kritische Aktion (%s) — sag innerhalb von 5 s \"ja\" zum Ausführen.\n", dec.Reason)
@@ -827,6 +851,14 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 
 	switch dec.Kind {
 	case router.ActionNone:
+		return nil
+
+	case router.ActionClarify:
+		// Clarification-Gate: nichts ausführen, eine kurze Rückfrage.
+		// Kein TTS vorhanden; Ausgabe wie beim Confirm-Gate über
+		// Konsole/Overlay, Antwort kommt als nächste Äußerung.
+		fmt.Printf("[RÜCKFRAGE] %s\n", dec.Text)
+		e.overlay.SetStatus(win32.StateWorking, "RUECKFRAGE")
 		return nil
 
 	case router.ActionOpenApp:
@@ -1396,12 +1428,12 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		}
 		screen := e.capturePlannerScreenContext(ctx)
 		fingerprint := loopguard.Fingerprint(screen.screenCtx)
-		if guard.BeginPass(fingerprint) == loopguard.BudgetExhausted {
-			return fmt.Errorf("Aufgabe nach %d Durchläufen ohne Zielerreichung gestoppt (Budget)", loopguard.DefaultMaxPasses)
+		if j := decision.Judge(decision.Signals{Loop: guard.BeginPass(fingerprint), HasLoop: true}); j.Verdict == decision.Abort {
+			return fmt.Errorf("Aufgabe nach %d Durchläufen ohne Zielerreichung gestoppt (%s)", loopguard.DefaultMaxPasses, j.Reason)
 		}
 		if pass > 0 {
-			if v := guard.RecordOutcome(fingerprint != prevFingerprint); v == loopguard.Stuck {
-				return fmt.Errorf("Bildschirm unverändert trotz Aktion — Schleife als festgefahren gestoppt (stuck_screen)")
+			if j := decision.Judge(decision.Signals{Loop: guard.RecordOutcome(fingerprint != prevFingerprint), HasLoop: true}); j.Verdict == decision.Abort {
+				return fmt.Errorf("Bildschirm unverändert trotz Aktion — Schleife als festgefahren gestoppt (%s)", j.Reason)
 			}
 		}
 		prevFingerprint = fingerprint
@@ -1440,17 +1472,18 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 			// The model may not silently declare a multi-step task done
 			// after one click. First empty plan triggers an explicit goal
 			// check on a fresh snapshot; only the second is accepted.
-			if guard.EmptyPlanAfterAction() {
+			if j := decision.JudgeEmptyPlan(guard.EmptyPlanAfterAction()); j.Verdict != decision.Done {
 				fmt.Println("[PLAN] Leerer Plan nach Aktion — ausdrückliche Zielprüfung statt stillem Ende")
 				goalCheckNote = "Du hast eben keinen Schritt vorgeschlagen, obwohl die Aufgabe möglicherweise nicht fertig ist. Sieh dir den Bildschirm genau an: Ist das Ziel wirklich erreicht, antworte []. Sonst mache den nächsten Schritt."
 				lastActionAt = time.Now()
 				continue
 			}
-			fmt.Println("[PLAN] Ziel nach Prüfung als erreicht akzeptiert")
+			fmt.Println("[PLAN] Ziel nach Prüfung als erreicht akzeptiert (done)")
 			return nil
 		}
 		if v := guard.RecordPlan(planSignature(steps)); v != loopguard.Continue {
-			return fmt.Errorf("Schleife gestoppt (%s): gleicher Plan auf gleichem Bildschirm", v)
+			j := decision.Judge(decision.Signals{Loop: v, HasLoop: true})
+			return fmt.Errorf("Schleife gestoppt (%s/%s): gleicher Plan auf gleichem Bildschirm", j.Verdict, j.Reason)
 		}
 		fmt.Printf("[PLAN] %d Schritt(e) via %s (UIA: %d Elemente)\n", len(steps), provider, len(screen.idMap))
 
@@ -1610,7 +1643,6 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 	}
 	return nil
 }
-
 
 // planSignature is a compact identity of a plan for loopguard stuck detection.
 func planSignature(steps []planner.Step) string {
