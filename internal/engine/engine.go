@@ -654,7 +654,9 @@ func (e *Engine) handleWakeUtterance(ctx context.Context, utt win32.Utterance) {
 		return
 	}
 
-	sttRes, err := e.stt.Transcribe(ctx, utt.WAV)
+	sttCtx, sttCancel := context.WithTimeout(ctx, 6*time.Second)
+	sttRes, err := e.stt.Transcribe(sttCtx, utt.WAV)
+	sttCancel()
 	if err != nil || ctx.Err() != nil {
 		return
 	}
@@ -808,11 +810,21 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 			e.recordActionContext(utterance, dec, fgBefore.HWND)
 			return nil
 		}
-		// Only send Ctrl+Z on dictation correction if the foreground window is STILL the exact same window!
+		// On dictation/typing correction, replace ONLY if the foreground window is STILL the exact same window.
+		// Prefer exact Backspace deletion for short previously typed text (works in search boxes like WhatsApp
+		// where Ctrl+Z does nothing); fall back to Ctrl+Z for longer text.
 		if isReplace {
 			if prev, ok := e.getRecentContext(30 * time.Second); ok && prev.WindowHWND != 0 && prev.WindowHWND == fgBefore.HWND {
-				_ = win32.PressHotkey([]string{"ctrl", "z"})
-				time.Sleep(40 * time.Millisecond)
+				prevRunes := len([]rune(prev.TypedText))
+				if prevRunes > 0 && prevRunes <= 40 {
+					for i := 0; i < prevRunes; i++ {
+						_ = win32.PressHotkey([]string{"backspace"})
+					}
+					time.Sleep(35 * time.Millisecond)
+				} else {
+					_ = win32.PressHotkey([]string{"ctrl", "z"})
+					time.Sleep(40 * time.Millisecond)
+				}
 			}
 		}
 		if err := win32.TypeText(dec.Text, func() bool { return e.isStale(ep) || ctx.Err() != nil }); err != nil {
@@ -1436,6 +1448,8 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 					if err := win32.TypeText(st.Text, func() bool { return e.isStale(ep) || ctx.Err() != nil }); err != nil {
 						return err
 					}
+					fgTyped, _ := win32.ForegroundSnapshot()
+					e.recordActionContext(utterance, router.Decision{Kind: router.ActionTypeText, Text: st.Text, Reason: "Plan type"}, fgTyped.HWND)
 				}
 				executedSummary = append(executedSummary, "type")
 

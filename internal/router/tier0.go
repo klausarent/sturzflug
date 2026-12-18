@@ -72,7 +72,7 @@ var (
 	reSearch           = regexp.MustCompile(`(?i)^(?:such(?:e|en|t)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell|einfach)\s+)*(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
 	reSearchEnd        = regexp.MustCompile(`(?i)^(.+?)\s+(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)$`)
 	reSearch2          = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
-	reSpelledTail      = regexp.MustCompile(`(?i)^(.*?)(?:,|\s+)\s*([a-zäöü](?:\s+[a-zäöü]){2,11})$`)
+	reSpelledTail      = regexp.MustCompile(`(?i)^(.*?)(?:,|\s+)?\b([a-zäöü](?:[\s-]+[a-zäöü]){2,11})$`)
 	reOpen       = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|open|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
 	reOpenAfter  = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
 	reClick      = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
@@ -526,7 +526,7 @@ func collapseSpelledTail(q string) string {
 		return q
 	}
 	prefix := strings.TrimSpace(strings.TrimRight(m[1], ",;:- "))
-	spelled := strings.ReplaceAll(strings.TrimSpace(m[2]), " ", "")
+	spelled := strings.NewReplacer(" ", "", "-", "").Replace(strings.TrimSpace(m[2]))
 	if len([]rune(spelled)) < 3 {
 		return q
 	}

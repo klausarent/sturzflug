@@ -68,4 +68,12 @@ func TestCorrectionFlowDE(t *testing.T) {
 	if s1.SearchEngine != "amazon" || s1.URL != "https://www.amazon.de/s?k=kopfh%C3%B6rern" {
 		t.Fatalf("ApplySearchScope(amazon) = %+v", s1)
 	}
+
+	// Spelled-out correction after planned typing ("News" -> "Ich meinte M-U-S-E." -> "MUSE")
+	prevTyped := LastActionContext{Kind: ActionTypeText, TypedText: "News"}
+	corrMuse := ParseCorrectionDE("Ich meinte M-U-S-E.")
+	d5, ok := ResolveCorrection(corrMuse, prevTyped, mockKnownApp)
+	if !ok || d5.Kind != ActionTypeText || d5.Text != "MUSE" {
+		t.Fatalf("ResolveCorrection(M-U-S-E) = (%+v, %v), want MUSE", d5, ok)
+	}
 }

@@ -92,7 +92,7 @@ func ResolveCorrection(corr Correction, prev LastActionContext, matchKnownApp fu
 		return Decision{}, false
 	}
 
-	rep := strings.TrimSpace(corr.Replacement)
+	rep := collapseSpelledTail(strings.TrimSpace(corr.Replacement))
 	if rep == "" {
 		return Decision{}, false
 	}
