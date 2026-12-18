@@ -2,7 +2,7 @@
 
 Sprachsteuerung für Windows 11 auf Deutsch als einzelne Go-Datei (`sturzflug.exe`, `7,6 MB`, `CGO_ENABLED=0`). Kein Python, kein CUDA, keine 3-GB-Modelle auf der Platte.
 
-`F9` gedrückt halten, auf Deutsch sprechen, loslassen. Einfache Befehle wie App-Wechsel, Webseiten, Suche, Scrollen, Diktat und *„rückgängig“* laufen in unter `5 ms` lokal ab. Visuelle Klickziele löst Sturzflug über Win32-Controls oder ein zweistufiges Koordinatenraster mit Cloudflare `@cf/cloudflare/clef-2` auf. Das greift auch in Electron- und Dark-Mode-Apps ohne Windows-UIA-Baum.
+Sag **„Luno, öffne Chrome“** oder zuerst **„Luno“** und dann deinen Befehl (optional geht weiterhin `F9` gedrückt halten). Einfache Befehle wie App-Wechsel, Webseiten, Suche, Scrollen, Diktat und *„rückgängig“* laufen in unter `5 ms` lokal ab. Visuelle Klickziele löst Sturzflug über Win32-Controls oder ein zweistufiges Koordinatenraster mit Cloudflare `@cf/cloudflare/clef-2` auf. Das greift auch in Electron- und Dark-Mode-Apps ohne Windows-UIA-Baum.
 
 > English version: [README.en.md](README.en.md)
 
@@ -48,11 +48,13 @@ Gemessen auf einem Windows-11-Laptop (`3200×2000`, 200 % DPI, HDR aktiv) mit `s
 .\sturzflug.exe --dry-run
 ```
 
-## Hotkeys
+## Steuerung & Hotkeys
 
-| Taste | Funktion |
+| Auslöser | Funktion |
 |---|---|
-| `F9` gedrückt halten | Sprechen (Push-to-Talk; Taste wird vor der Ziel-App abgefangen) |
+| **„Luno, …“** sagen | Freihändig direkt ausführen (z. B. *„Luno, öffne Chrome“*) |
+| **„Luno“** sagen (Pause) | Luno leuchtet türkis und hört 8 Sekunden aktiv auf den nächsten Befehl |
+| `F9` gedrückt halten | Optionales Push-to-Talk (ohne Startwort; Taste wird abgefangen) |
 | `Strg + Umschalt + F9` | Zwischen Live-Modus und Dry-Run umschalten |
 | `Pause` oder `Esc` | Laufenden Plan sofort abbrechen |
 | Eigene Mausbewegung | Bricht mehrstufige Pläne sofort ab (User-Takeover) |

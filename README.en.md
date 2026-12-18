@@ -2,7 +2,7 @@
 
 German-first voice desktop control for Windows 11 in a single `7.6 MB` pure-Go executable (`sturzflug.exe`, `CGO_ENABLED=0`). No Python, no CUDA, and no multi-gigabyte local model downloads.
 
-Hold `F9`, speak in German, release. Common desktop actions (app switching, websites, direct web searches, scrolling, dictation, hotkeys, and *„rückgängig“* undo) execute locally in under `5 ms`. Visual click targets resolve via a fast Win32 child-control path or a 2-stage coarse-to-fine coordinate grid powered by Cloudflare `@cf/cloudflare/clef-2`, including dark-mode Electron apps with empty Windows UIA trees.
+Say **"Luno, öffne Chrome"** (hands-free wake word, with optional `F9` push-to-talk). Common desktop actions (app switching, websites, direct web searches, scrolling, dictation, hotkeys, and *„rückgängig“* undo) execute locally in under `5 ms`. Visual click targets resolve via a fast Win32 child-control path or a 2-stage coarse-to-fine coordinate grid powered by Cloudflare `@cf/cloudflare/clef-2`, including dark-mode Electron apps with empty Windows UIA trees.
 
 > Deutsche Version: [README.md](README.md)
 

@@ -44,6 +44,9 @@ type Engine struct {
 	pttSessID atomic.Uint64
 	dryRun    atomic.Bool
 
+	wakeMu          sync.Mutex
+	wakeActiveUntil time.Time
+
 	confirmMu sync.Mutex
 	pending   *pendingConfirm
 }
@@ -96,6 +99,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		return fmt.Errorf("Mikrofon-Start fehlgeschlagen: %w", err)
 	}
 	defer e.audio.Stop()
+	e.audio.SetWakeVAD(e.cfg.WakeMode)
 
 	if err := e.hooks.Start(); err != nil {
 		return fmt.Errorf("Globale Hotkeys fehlgeschlagen: %w", err)
@@ -111,18 +115,30 @@ func (e *Engine) Run(ctx context.Context) error {
 	if e.dryRun.Load() {
 		modeStr = "DRY-RUN (Simulation)"
 	}
-	fmt.Printf("\n=== STURZFLUG bereit (%s) ===\n", modeStr)
+	wakeLabel := strings.ToUpper(e.cfg.WakeWord[:1]) + e.cfg.WakeWord[1:]
+	fmt.Printf("\n=== STURZFLUG + LUNO bereit (%s) ===\n", modeStr)
 	fmt.Printf("  Mikrofon:  %d Hz, %d Kanal/Kanäle\n", e.audio.SampleRate(), e.audio.Channels())
 	fmt.Printf("  STT:       %s (Deutsch)\n", e.cfg.STTProvider)
 	fmt.Printf("  Grounding: Win32 Fast-Path + Cloudflare %s (2-Stufen-Raster)\n", e.cfg.ClefModel)
 	fmt.Printf("  Planer:    %s\n", e.cfg.PlannerMode)
-	fmt.Println("  Hotkeys:   [F9 halten] Sprechen | [Strg+Umschalt+F9] Live/Dry-Run | [Pause/Esc] Stopp | [Strg+C] Beenden")
+	if e.cfg.WakeMode {
+		fmt.Printf("  Startwort: \"%s\" (z. B. \"%s, öffne Chrome\" oder erst \"%s\" sagen) | [F9] geht weiterhin optional\n", wakeLabel, wakeLabel, wakeLabel)
+	} else {
+		fmt.Println("  Modus:     Push-to-Talk ([F9 halten] zum Sprechen)")
+	}
+	fmt.Println("  Hotkeys:   [Strg+Umschalt+F9] Live/Dry-Run | [Pause/Esc] Stopp | [Strg+C] Beenden")
 	fmt.Println()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case utt := <-e.audio.Utterances():
+			if !e.cfg.WakeMode {
+				continue
+			}
+			ep := e.epoch.Add(1)
+			go e.handleWakeUtterance(ctx, ep, utt)
 		case ev := <-e.hooks.Events():
 			switch ev {
 			case win32.EventPTTDown:
@@ -168,11 +184,94 @@ func (e *Engine) Run(ctx context.Context) error {
 }
 
 func (e *Engine) refreshIdleHUD() {
-	if e.dryRun.Load() {
-		e.overlay.SetStatus(win32.StateDryRun, "DRY-RUN [F9]")
-	} else {
-		e.overlay.SetStatus(win32.StateIdle, "STURZFLUG [F9]")
+	if e.isWakeWindowOpen() {
+		e.overlay.SetStatus(win32.StateListening, "LUNO HOERT ZU")
+		return
 	}
+	if e.dryRun.Load() {
+		e.overlay.SetStatus(win32.StateDryRun, "DRY-RUN")
+	} else {
+		e.overlay.SetStatus(win32.StateIdle, "LUNO")
+	}
+}
+
+func (e *Engine) openWakeWindow(d time.Duration) {
+	e.wakeMu.Lock()
+	e.wakeActiveUntil = time.Now().Add(d)
+	e.wakeMu.Unlock()
+	e.overlay.SetStatus(win32.StateListening, "LUNO HOERT ZU")
+	time.AfterFunc(d+100*time.Millisecond, func() {
+		if !e.isWakeWindowOpen() {
+			e.refreshIdleHUD()
+		}
+	})
+}
+
+func (e *Engine) closeWakeWindow() {
+	e.wakeMu.Lock()
+	e.wakeActiveUntil = time.Time{}
+	e.wakeMu.Unlock()
+}
+
+func (e *Engine) isWakeWindowOpen() bool {
+	e.wakeMu.Lock()
+	ok := time.Now().Before(e.wakeActiveUntil)
+	e.wakeMu.Unlock()
+	return ok
+}
+
+func (e *Engine) handleWakeUtterance(ctx context.Context, ep uint64, utt win32.Utterance) {
+	t0 := time.Now()
+	if e.cfg.SaveLastClick {
+		_ = os.MkdirAll("artifacts", 0o755)
+		_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), utt.WAV, 0o644)
+	}
+	if e.isStale(ep) {
+		return
+	}
+
+	sttRes, err := e.stt.Transcribe(ctx, utt.WAV)
+	if err != nil {
+		return
+	}
+	if e.isStale(ep) {
+		return
+	}
+	text := strings.TrimSpace(sttRes.Text)
+	if text == "" {
+		return
+	}
+
+	wake := router.ExtractWakeCommand(text, e.cfg.WakeWord)
+	cmdText := ""
+	if wake.Triggered {
+		if wake.Command == "" {
+			fmt.Printf("[LUNO] Ich höre zu! (8 s aktiv — sag jetzt deinen Befehl) (%.0f ms | %.2fs Audio, Peak %.3f)\n",
+				sttRes.LatencyMs, utt.DurSec, utt.RawPeak)
+			e.openWakeWindow(8 * time.Second)
+			return
+		}
+		cmdText = wake.Command
+		e.closeWakeWindow()
+	} else if e.isWakeWindowOpen() {
+		cmdText = text
+		e.closeWakeWindow()
+	} else {
+		// Ambient speech without "Luno" -> stay quiet.
+		return
+	}
+
+	fmt.Printf("[LUNO GEHÖRT] %q (%.0f ms via %s | %.2fs Audio, Peak %.3f)\n",
+		cmdText, sttRes.LatencyMs, sttRes.Provider, utt.DurSec, utt.RawPeak)
+
+	dec := router.RouteGerman(cmdText, win32.MatchKnownApp)
+	if err := e.executeDecision(ctx, ep, dec, t0); err != nil {
+		fmt.Printf("[FEHLER] %v\n", err)
+		e.overlay.SetStatus(win32.StateError, "FEHLER")
+		time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
+		return
+	}
+	e.refreshIdleHUD()
 }
 
 func (e *Engine) isStale(ep uint64) bool {

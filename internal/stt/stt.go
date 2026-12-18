@@ -150,7 +150,7 @@ func (c *Client) transcribeCFWhisper(ctx context.Context, wav []byte) (Result, e
 		"task":                       "transcribe",
 		"vad_filter":                 true,
 		"condition_on_previous_text": false,
-		"initial_prompt":             "Deutsche Windows-Sprachbefehle: Öffne Chrome, öffne Outlook, geh auf heise punkt de, such auf YouTube nach, klick auf die Chatbox, schreib, scroll runter, rückgängig, abbrechen, dort drüben.",
+		"initial_prompt":             "Luno, öffne Chrome. Luno, öffne Outlook. Luno, geh auf heise punkt de. Luno, such auf YouTube nach. Luno, klick auf die Chatbox. Luno, schreib. Luno, scroll runter. Luno, rückgängig. Luno, abbrechen.",
 	}
 	raw, _ := json.Marshal(payload)
 	endpoint := fmt.Sprintf(

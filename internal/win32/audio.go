@@ -26,9 +26,18 @@ const (
 	targetSampleRate  = 16000
 	chunkMs           = 40
 	numWaveBuffers    = 8
-	preRollSamples    = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Öff...") is never clipped
-	maxCaptureSamples = targetSampleRate * 25
+	preRollSamples    = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Luno"/"Öff...") is never clipped
+	maxCaptureSamples = targetSampleRate * 14
+	vadSilenceChunks  = 16 // 16 * 40ms = 640 ms trailing silence ends a hands-free utterance
+	vadOnsetChunks    = 2  // 2 * 40ms = 80 ms speech onset debounce
 )
+
+// Utterance is a complete hands-free VAD speech segment ready for STT.
+type Utterance struct {
+	WAV     []byte
+	DurSec  float64
+	RawPeak float64
+}
 
 var (
 	modWinmm = windows.NewLazySystemDLL("winmm.dll")
@@ -124,21 +133,50 @@ type AudioRecorder struct {
 	stopCh  chan struct{}
 	doneCh  chan struct{}
 
-	mu        sync.Mutex
-	sessionID uint64
-	recording bool
-	preRoll   []int16
-	captured  []int16
-	lastRMS   float64
-	nextBuf   int
+	mu         sync.Mutex
+	sessionID  uint64
+	recording  bool
+	preRoll    []int16
+	captured   []int16
+	lastRMS    float64
+	nextBuf    int
+
+	// Continuous hands-free VAD state (active when wakeVADEnabled == true and PTT is not held)
+	wakeVADEnabled bool
+	vadActive      bool
+	vadSpeechRun   int
+	vadSilenceRun  int
+	vadNoiseFloor  float64
+	vadBuf         []int16
+	utterances     chan Utterance
 }
 
 // NewAudioRecorder constructs a recorder (deviceID < 0 selects Windows WAVE_MAPPER).
 func NewAudioRecorder(deviceID int) *AudioRecorder {
 	return &AudioRecorder{
-		deviceID: deviceID,
-		preRoll:  make([]int16, 0, preRollSamples),
+		deviceID:      deviceID,
+		preRoll:       make([]int16, 0, preRollSamples),
+		vadNoiseFloor: 0.005,
+		utterances:    make(chan Utterance, 4),
 	}
+}
+
+// SetWakeVAD enables or disables continuous hands-free utterance detection for wake-word mode.
+func (a *AudioRecorder) SetWakeVAD(enabled bool) {
+	a.mu.Lock()
+	a.wakeVADEnabled = enabled
+	if !enabled {
+		a.vadActive = false
+		a.vadSpeechRun = 0
+		a.vadSilenceRun = 0
+		a.vadBuf = nil
+	}
+	a.mu.Unlock()
+}
+
+// Utterances returns completed hands-free VAD WAV segments.
+func (a *AudioRecorder) Utterances() <-chan Utterance {
+	return a.utterances
 }
 
 // Start opens the microphone with format fallback (16k Mono -> 48k Stereo -> 44.1k Stereo)
@@ -378,6 +416,9 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 	a.mu.Lock()
 	a.lastRMS = rms
 	if a.recording {
+		// PTT overrides VAD
+		a.vadActive = false
+		a.vadBuf = nil
 		rem := maxCaptureSamples - len(a.captured)
 		if rem > 0 {
 			if len(samples) > rem {
@@ -385,13 +426,89 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 			}
 			a.captured = append(a.captured, samples...)
 		}
-	} else {
-		a.preRoll = append(a.preRoll, samples...)
-		if len(a.preRoll) > preRollSamples {
-			a.preRoll = append(a.preRoll[:0], a.preRoll[len(a.preRoll)-preRollSamples:]...)
+		a.mu.Unlock()
+		return
+	}
+
+	var emitSamples []int16
+	if a.wakeVADEnabled {
+		// Compute chunk RMS after stripping DC mean so laptop fan offset doesn't false-trigger VAD.
+		var mean float64
+		for _, s := range samples {
+			mean += float64(s)
+		}
+		mean /= float64(len(samples))
+		var acSq float64
+		for _, s := range samples {
+			d := (float64(s) - mean) / 32768.0
+			acSq += d * d
+		}
+		acRMS := math.Sqrt(acSq / float64(len(samples)))
+
+		thresh := math.Max(0.011, a.vadNoiseFloor*2.6)
+		if !a.vadActive {
+			if acRMS >= thresh {
+				a.vadSpeechRun++
+				if a.vadSpeechRun >= vadOnsetChunks {
+					a.vadActive = true
+					a.vadSilenceRun = 0
+					a.vadBuf = make([]int16, 0, targetSampleRate*4)
+					a.vadBuf = append(a.vadBuf, a.preRoll...)
+					a.vadBuf = append(a.vadBuf, samples...)
+				}
+			} else {
+				a.vadSpeechRun = 0
+				// Slow EMA tracking of ambient room noise floor
+				a.vadNoiseFloor = a.vadNoiseFloor*0.97 + acRMS*0.03
+				if a.vadNoiseFloor < 0.002 {
+					a.vadNoiseFloor = 0.002
+				} else if a.vadNoiseFloor > 0.025 {
+					a.vadNoiseFloor = 0.025
+				}
+			}
+		} else {
+			a.vadBuf = append(a.vadBuf, samples...)
+			if acRMS < thresh*0.72 {
+				a.vadSilenceRun++
+			} else {
+				a.vadSilenceRun = 0
+			}
+			if a.vadSilenceRun >= vadSilenceChunks || len(a.vadBuf) >= maxCaptureSamples {
+				emitSamples = a.vadBuf
+				a.vadBuf = nil
+				a.vadActive = false
+				a.vadSpeechRun = 0
+				a.vadSilenceRun = 0
+			}
 		}
 	}
+
+	a.preRoll = append(a.preRoll, samples...)
+	if len(a.preRoll) > preRollSamples {
+		a.preRoll = append(a.preRoll[:0], a.preRoll[len(a.preRoll)-preRollSamples:]...)
+	}
 	a.mu.Unlock()
+
+	if len(emitSamples) >= targetSampleRate/4 { // >= 250 ms
+		HighPass85Hz(emitSamples)
+		rawPeak := PeakPCM16(emitSamples)
+		if rawPeak >= 0.012 {
+			trimmed := TrimSilencePCM16(emitSamples, 0.015, targetSampleRate*120/1000)
+			if len(trimmed) >= targetSampleRate/5 {
+				emitSamples = trimmed
+			}
+			NormalizePCM16(emitSamples)
+			u := Utterance{
+				WAV:     EncodeWAV16kMono(emitSamples),
+				DurSec:  float64(len(emitSamples)) / float64(targetSampleRate),
+				RawPeak: rawPeak,
+			}
+			select {
+			case a.utterances <- u:
+			default:
+			}
+		}
+	}
 }
 
 func convertTo16kMono(raw []byte, srcRate, srcChannels int) []int16 {

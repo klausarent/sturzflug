@@ -84,8 +84,11 @@ Verwendung:
   sturzflug version              Zeigt Version und Build-Info
 
 Optionen für run:
+  --wake-word <wort> Startwort (Standard: luno)
+  --ptt              Nur Push-to-Talk (F9) statt dauerhaftem Startwort
+  --stt <provider>   STT-Provider (cf-nova3, cf-whisper, openai-compat)
   --dry-run          Simulationsmodus (zeigt Ziele & Klicks, klickt aber nicht)
-  --no-overlay       Ohne Win32-Status-HUD starten
+  --no-overlay       Ohne Luno-Avatar-Overlay starten
   --no-privacy-guard Passwortmanager-Schutz deaktivieren
   --config <pfad>    Eigene config.json laden
 `, version)
@@ -94,8 +97,10 @@ Optionen für run:
 func runAssistant(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	dryRun := fs.Bool("dry-run", false, "Nur simulieren, keine echten Klicks/Eingaben senden")
-	noOverlay := fs.Bool("no-overlay", false, "Win32-HUD deaktivieren")
+	noOverlay := fs.Bool("no-overlay", false, "Luno-Avatar-Overlay deaktivieren")
 	noPrivacy := fs.Bool("no-privacy-guard", false, "Passwortmanager-Schutz deaktivieren")
+	pttOnly := fs.Bool("ptt", false, "Nur F9 Push-to-Talk statt Startwort Luno")
+	wakeWord := fs.String("wake-word", "", "Eigenes Startwort (Standard: luno)")
 	sttFlag := fs.String("stt", "", "STT-Provider überschreiben (cf-nova3, cf-whisper, openai-compat)")
 	cfgPath := fs.String("config", "", "Pfad zur config.json")
 	_ = fs.Parse(args)
@@ -112,6 +117,12 @@ func runAssistant(args []string) error {
 	}
 	if *noPrivacy {
 		cfg.PrivacyGuard = false
+	}
+	if *pttOnly {
+		cfg.WakeMode = false
+	}
+	if strings.TrimSpace(*wakeWord) != "" {
+		cfg.WakeWord = strings.TrimSpace(*wakeWord)
 	}
 	if strings.TrimSpace(*sttFlag) != "" {
 		cfg.STTProvider = strings.TrimSpace(*sttFlag)

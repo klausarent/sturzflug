@@ -34,6 +34,8 @@ type Config struct {
 	CFPlannerModel string `json:"cf_planner_model"`
 
 	// Execution & UX
+	WakeMode        bool   `json:"wake_mode"` // true = hands-free wake word ("Luno"), false = F9 PTT only
+	WakeWord        string `json:"wake_word"` // default "luno"
 	DryRun          bool   `json:"dry_run"`
 	ShowOverlay     bool   `json:"show_overlay"`
 	PrivacyGuard    bool   `json:"privacy_guard"`
@@ -58,6 +60,8 @@ func Default() Config {
 		OllamaURL:       "http://127.0.0.1:11434",
 		OllamaModel:     "qwen2.5:3b",
 		CFPlannerModel:  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		WakeMode:        true,
+		WakeWord:        "luno",
 		DryRun:          false,
 		ShowOverlay:     true,
 		PrivacyGuard:    true,
@@ -167,6 +171,9 @@ func Load(customPath string) (Config, error) {
 	}
 	if strings.TrimSpace(cfg.CFPlannerModel) == "" {
 		cfg.CFPlannerModel = def.CFPlannerModel
+	}
+	if strings.TrimSpace(cfg.WakeWord) == "" {
+		cfg.WakeWord = def.WakeWord
 	}
 	if cfg.PTTPostRollMs <= 0 {
 		cfg.PTTPostRollMs = def.PTTPostRollMs
