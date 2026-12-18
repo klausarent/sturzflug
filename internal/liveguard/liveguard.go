@@ -21,6 +21,14 @@ type Action struct {
 	Tool   string // click_id, click_target, type_text, hotkey, scroll
 	Target string // element name / visual target, may be empty
 	X, Y   int    // click coordinates, 0/0 when unknown
+	// Identity for the loop guard (Codex PR6): repetitions count
+	// per task + window + role + stable element identity.
+	// Coordinates are only a fallback — the GSC toggle (388,362)
+	// and the real search field (384,362) must not share a counter.
+	TaskID    string
+	Window    string // hwnd/process/title identity
+	Role      string // UIA role label (Button, Edit, ...)
+	ElementID string // stable identity (AutomationID or name+role)
 	// Fingerprint of the screen BEFORE the action and Changed tells
 	// whether the post-action screen differs. ChangedKnown=false
 	// means the engine could not compare (no pre-screen).
@@ -67,9 +75,8 @@ func coordBucket(x, y int) string {
 }
 
 func actionKey(a Action) string {
-	// Normalize visual targets to their first content tokens so
-	// "OK button in the Installer Language dialog" and "...window"
-	// count as the same repeated target.
+	// Visual targets: first content tokens, so "...dialog" and
+	// "...window" count as the same repeated target.
 	var toks []string
 	for _, f := range strings.Fields(strings.ToLower(a.Target)) {
 		f = strings.Trim(f, ".,;:!?\"'()")
@@ -82,12 +89,21 @@ func actionKey(a Action) string {
 		}
 	}
 	target := strings.Join(toks, " ")
-	if b := coordBucket(a.X, a.Y); b != "" {
-		// Coordinates dominate: alternating labels on the same spot
-		// (emotionaleffects.de <-> landorya.world toggle) are one loop.
-		return a.Tool + "@" + b
+	identity := a.ElementID
+	if identity == "" && a.Role != "" {
+		identity = a.Role + ":" + target
 	}
-	return a.Tool + ":" + target
+	if identity != "" {
+		// Role+identity dominate: toggle vs search field differ
+		// even 4 px apart.
+		return a.TaskID + "|" + a.Window + "|" + a.Tool + "|" + strings.ToLower(identity)
+	}
+	if b := coordBucket(a.X, a.Y); b != "" {
+		// Coordinates only as fallback when no identity is known:
+		// alternating labels on the same spot are one loop.
+		return a.TaskID + "|" + a.Window + "|" + a.Tool + "@" + b
+	}
+	return a.TaskID + "|" + a.Window + "|" + a.Tool + ":" + target
 }
 
 // Guard tracks repetitions within one user utterance / task. A new
@@ -95,6 +111,7 @@ func actionKey(a Action) string {
 // ("schließ das" twice) are never blocked.
 type Guard struct {
 	mu        sync.Mutex
+	taskID    string
 	utterance string
 	counts    map[string]int
 	unchanged map[string]int
@@ -112,6 +129,21 @@ func (g *Guard) BeginUtterance(u string) {
 	u = strings.TrimSpace(u)
 	if u != "" && u != g.utterance {
 		g.utterance = u
+		g.counts = map[string]int{}
+		g.unchanged = map[string]int{}
+	}
+}
+
+// BeginTask resets the guard for a new speech order. A new order
+// resets the counters even when worded identically to the last one
+// (Codex PR6: same wording kept the old counter and blocked the
+// correct field).
+func (g *Guard) BeginTask(taskID, utterance string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if taskID != "" && taskID != g.taskID {
+		g.taskID = taskID
+		g.utterance = strings.TrimSpace(utterance)
 		g.counts = map[string]int{}
 		g.unchanged = map[string]int{}
 	}
@@ -203,7 +235,22 @@ func JudgeHotkey(keys []string, utterance string) HotkeyPolicy {
 	case "win+r", "ctrl+alt+del", "ctrl+alt+delete":
 		return HotkeyPolicy{Reason: "hotkey_blocked",
 			Message: "Dieser Hotkey ist blockiert. Nutze sichtbare UI-Elemente per click_id."}
+	case "enter", "return":
+		// Separate Enter hotkey = send effect, same judgment as
+		// type_text press_enter and clicking "Absenden".
+		j := JudgeEffect(EffectSend, utterance)
+		return HotkeyPolicy{Allowed: j.Allowed, ConfirmRequired: !j.Allowed, Reason: j.Reason, Message: j.Message}
+	case "delete", "del", "entf":
+		j := JudgeEffect(EffectDelete, utterance)
+		if ParseIntent(utterance).Forbidden[EffectDelete] {
+			return HotkeyPolicy{ConfirmRequired: true, Reason: j.Reason, Message: j.Message}
+		}
+		return HotkeyPolicy{Allowed: true, Reason: "clear"}
 	case "alt+f4":
+		if ParseIntent(utterance).Forbidden[EffectClose] {
+			return HotkeyPolicy{ConfirmRequired: true, Reason: "user_forbade_close",
+				Message: "Nicht ausgeführt: Der Nutzer hat Schließen in dieser Äußerung ausdrücklich ausgeschlossen."}
+		}
 		if ExplicitCloseIntent(utterance) {
 			return HotkeyPolicy{Allowed: true, Reason: "explicit_close",
 				Message: "Alt+F4 erlaubt: Nutzer hat Schließen ausdrücklich verlangt. Vorgang wird protokolliert."}
@@ -215,8 +262,10 @@ func JudgeHotkey(keys []string, utterance string) HotkeyPolicy {
 }
 
 // AppForegroundMatch reports whether the foreground window plausibly
-// is the requested app. aliases maps canonical app -> process names
-// and title hints; unknown apps fall back to substring matching.
+// is the requested app. Process first (Codex PR6): a Chrome tab
+// titled "Excel-Vorlagen" is not Excel. For known apps the process
+// must match; the title only counts when no process is known.
+// Unknown apps fall back to process substring, then title.
 func AppForegroundMatch(app, procName, title string) bool {
 	app = strings.ToLower(strings.TrimSpace(app))
 	proc := strings.ToLower(strings.TrimSpace(procName))
@@ -225,24 +274,30 @@ func AppForegroundMatch(app, procName, title string) bool {
 		return false
 	}
 	known := map[string][]string{
-		"notepad": {"notepad.exe", "editor", "notepad"}, "editor": {"notepad.exe", "editor"},
-		"chrome": {"chrome.exe", "chrome"}, "browser": {"chrome.exe", "msedge.exe", "firefox.exe"},
-		"edge": {"msedge.exe", "edge"}, "firefox": {"firefox.exe"},
-		"excel": {"excel.exe", "excel"}, "word": {"winword.exe", "word"},
-		"outlook":  {"olk.exe", "outlook.exe", "outlook"},
-		"explorer": {"explorer.exe"}, "vscode": {"code.exe", "visual studio code"},
-		"code": {"code.exe", "visual studio code"}, "terminal": {"windowsterminal.exe", "pwsh.exe", "cmd.exe", "terminal"},
-		"rechner": {"calculatorapp.exe", "calc.exe", "rechner"}, "teams": {"ms-teams.exe", "teams.exe", "teams"},
+		"notepad": {"notepad.exe"}, "editor": {"notepad.exe"},
+		"chrome": {"chrome.exe"}, "browser": {"chrome.exe", "msedge.exe", "firefox.exe"},
+		"edge": {"msedge.exe"}, "firefox": {"firefox.exe"},
+		"excel": {"excel.exe"}, "word": {"winword.exe"},
+		"outlook":  {"olk.exe", "outlook.exe"},
+		"explorer": {"explorer.exe"}, "vscode": {"code.exe"},
+		"code": {"code.exe"}, "terminal": {"windowsterminal.exe", "pwsh.exe", "cmd.exe"},
+		"rechner": {"calculatorapp.exe", "calc.exe"}, "teams": {"ms-teams.exe", "teams.exe"},
 	}
-	if hints, ok := known[app]; ok {
-		for _, h := range hints {
-			if proc == h || strings.Contains(t, h) {
-				return true
+	if procs, ok := known[app]; ok {
+		if proc != "" {
+			for _, p := range procs {
+				if proc == p {
+					return true
+				}
 			}
+			return false // contradicting process: title never wins
 		}
-		return false
+		return strings.Contains(t, app)
 	}
-	return strings.Contains(proc, app) || strings.Contains(t, app)
+	if proc != "" {
+		return strings.Contains(proc, app)
+	}
+	return strings.Contains(t, app)
 }
 
 // EditableControlType reports whether a UIA control type accepts

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/klausarent/sturzflug/internal/buildinfo"
 	"github.com/klausarent/sturzflug/internal/config"
 	"github.com/klausarent/sturzflug/internal/engine"
 	"github.com/klausarent/sturzflug/internal/grounding"
@@ -23,7 +24,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/win32"
 )
 
-const version = "0.1.0"
+var version = buildinfo.Version
 
 func main() {
 	if len(os.Args) < 2 {
@@ -56,7 +57,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "version", "--version", "-v":
-		fmt.Printf("Sturzflug v%s (windows/amd64, Go Pure Win32)\n", version)
+		fmt.Printf("%s (windows/amd64, Go Pure Win32)\n", buildinfo.Banner("version"))
 	case "help", "--help", "-h":
 		printUsage()
 	default:

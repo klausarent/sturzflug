@@ -116,32 +116,21 @@ func TypeOutcomeMessage(typed string, screenChanged, changedKnown, textVisible b
 	}
 }
 
-var explicitEnterHints = []string{
-	"enter", "eingabetaste", "abschicken", "schick ab", "senden",
-	"sende", "send", "bestätige", "bestätigen", "submit", "suchen und öffnen",
-}
-
 // JudgePressEnter: typing is not sending. press_enter from the
 // model is honoured only when the user expressly asked for Enter /
-// sending in this utterance; otherwise Enter is stripped and the
-// tool result says so, so the model cannot claim "abgeschickt"
-// for text that was only typed (Antigravity chatbox, Denebola).
+// sending in this utterance (whole-word, clause-bound negation via
+// ParseIntent: "im Center" is dictation, "sende es noch nicht"
+// forbids). Otherwise Enter is stripped and the tool result says
+// so, so the model cannot claim "abgeschickt" for typed-only text.
 func JudgePressEnter(requested bool, utterance string) (allowed bool, note string) {
 	if !requested {
 		return false, "Nur getippt, NICHT abgeschickt (kein Enter). Nicht als gesendet melden."
 	}
-	u := strings.ToLower(utterance)
-	// "ohne Enter" / "nicht abschicken" wins over any hint.
-	if strings.Contains(u, "ohne enter") || strings.Contains(u, "nicht abschicken") ||
-		strings.Contains(u, "nicht senden") || strings.Contains(u, "nur tippen") {
-		return false, "Enter wurde nicht gedrückt: Nutzer wollte nur tippen, nicht senden. Text steht im Feld, ist NICHT abgeschickt."
+	j := JudgeEffect(EffectSend, utterance)
+	if j.Allowed {
+		return true, "Enter darf gedrückt werden, weil der Nutzer Senden/Bestätigen ausdrücklich verlangt hat. Versand gilt erst als bestätigt, wenn ein Nachweis vorliegt."
 	}
-	for _, h := range explicitEnterHints {
-		if strings.Contains(u, h) {
-			return true, "Enter gedrückt, weil der Nutzer Senden/Bestätigen ausdrücklich verlangt hat."
-		}
-	}
-	return false, "Enter wurde nicht gedrückt: Tippen ist nicht Senden, und der Nutzer hat kein Enter/Senden verlangt. Text steht im Feld, ist NICHT abgeschickt."
+	return false, "Enter wurde nicht gedrückt: " + j.Message + " Text steht als Entwurf im Feld, ist NICHT abgeschickt."
 }
 
 // IsPopupCloseTarget reports whether a clicked element plausibly
