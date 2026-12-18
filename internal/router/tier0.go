@@ -93,7 +93,7 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 	if raw == "" {
 		return Decision{Kind: ActionNone, Reason: "leer"}
 	}
-	norm := normalizeGermanCommand(raw)
+	norm := stripTrailingFillers(normalizeGermanCommand(raw))
 	if norm == "" {
 		return Decision{Kind: ActionNone, Reason: "leer"}
 	}
@@ -412,4 +412,22 @@ func normalizeGermanCommand(s string) string {
 	s = strings.Trim(s, ".!?,;:\"'„“")
 	// Collapse multiple whitespace
 	return strings.Join(strings.Fields(s), " ")
+}
+
+func stripTrailingFillers(norm string) string {
+	// Never strip fillers from explicit dictation ("schreib bitte Hallo")
+	if strings.HasPrefix(norm, "schreib") || strings.HasPrefix(norm, "diktier") || strings.HasPrefix(norm, "gib ein") {
+		return norm
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, suffix := range []string{" bitte", " sofort", " mal", " jetzt", " schnell", " gerade", " danke"} {
+			if strings.HasSuffix(norm, suffix) && len(norm) > len(suffix)+2 {
+				norm = strings.TrimSpace(strings.TrimSuffix(norm, suffix))
+				changed = true
+			}
+		}
+	}
+	return norm
 }

@@ -9,6 +9,8 @@ func TestExtractWakeCommand(t *testing.T) {
 		wantCmd string
 	}{
 		{"Luno, öffne Chrome.", true, "öffne Chrome."},
+		{"L'uno Chrome bitte", true, "Chrome bitte"},
+		{"L'uno öffne Chrome bitte sofort.", true, "öffne Chrome bitte sofort."},
 		{"Luno klick auf die Chatbox", true, "klick auf die Chatbox"},
 		{"Hey Luno, geh auf heise punkt de", true, "geh auf heise punkt de"},
 		{"Hallo Luna, schreib Hallo Welt", true, "schreib Hallo Welt"},

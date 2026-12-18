@@ -141,7 +141,7 @@ type AudioRecorder struct {
 	lastRMS    float64
 	nextBuf    int
 
-	// Continuous hands-free VAD state (active when wakeVADEnabled == true and PTT is not held)
+	// Continuous hands-free VAD + realtime PCM streaming state
 	wakeVADEnabled bool
 	vadActive      bool
 	vadSpeechRun   int
@@ -149,6 +149,12 @@ type AudioRecorder struct {
 	vadNoiseFloor  float64
 	vadBuf         []int16
 	utterances     chan Utterance
+
+	streamEnabled atomic.Bool
+	streamPCM     chan []byte
+	streamAccum   []int16
+	hpPrevX       float64
+	hpPrevY       float64
 }
 
 // NewAudioRecorder constructs a recorder (deviceID < 0 selects Windows WAVE_MAPPER).
@@ -158,7 +164,19 @@ func NewAudioRecorder(deviceID int) *AudioRecorder {
 		preRoll:       make([]int16, 0, preRollSamples),
 		vadNoiseFloor: 0.005,
 		utterances:    make(chan Utterance, 4),
+		streamPCM:     make(chan []byte, 32),
+		streamAccum:   make([]int16, 0, targetSampleRate/10),
 	}
+}
+
+// SetStreamEnabled toggles continuous 80 ms PCM16 streaming for WebSocket live ASR.
+func (a *AudioRecorder) SetStreamEnabled(enabled bool) {
+	a.streamEnabled.Store(enabled)
+}
+
+// StreamPCM returns continuous 80 ms 16 kHz mono PCM16 chunks for realtime WebSocket streaming.
+func (a *AudioRecorder) StreamPCM() <-chan []byte {
+	return a.streamPCM
 }
 
 // SetWakeVAD enables or disables continuous hands-free utterance detection for wake-word mode.
@@ -415,6 +433,38 @@ func (a *AudioRecorder) ingestSamples(samples []int16) {
 
 	a.mu.Lock()
 	a.lastRMS = rms
+
+	// Feed continuous 80ms PCM16 chunks (with live 85Hz high-pass + 2.5x clean mic boost for quiet laptop arrays)
+	if a.streamEnabled.Load() && !a.recording {
+		const alpha = 0.967
+		const streamGain = 2.6
+		for _, s := range samples {
+			x := float64(s)
+			y := alpha * (a.hpPrevY + x - a.hpPrevX)
+			a.hpPrevX = x
+			a.hpPrevY = y
+			v := y * streamGain
+			if v > 32767 {
+				v = 32767
+			} else if v < -32768 {
+				v = -32768
+			}
+			a.streamAccum = append(a.streamAccum, int16(math.Round(v)))
+		}
+		const chunkSamples = targetSampleRate * 80 / 1000 // 1280 samples = 80 ms = 2560 bytes
+		for len(a.streamAccum) >= chunkSamples {
+			out := make([]byte, chunkSamples*2)
+			for i := 0; i < chunkSamples; i++ {
+				binary.LittleEndian.PutUint16(out[i*2:i*2+2], uint16(a.streamAccum[i]))
+			}
+			a.streamAccum = append(a.streamAccum[:0], a.streamAccum[chunkSamples:]...)
+			select {
+			case a.streamPCM <- out:
+			default:
+			}
+		}
+	}
+
 	if a.recording {
 		// PTT overrides VAD
 		a.vadActive = false

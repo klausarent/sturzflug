@@ -36,6 +36,7 @@ type Engine struct {
 	hooks    *win32.HookManager
 	overlay  *win32.Overlay
 	stt      *stt.Client
+	stream   *stt.StreamClient
 	grounder *grounding.Clef2Grounder
 	planner  *planner.Planner
 	journal  *journal.Journal
@@ -46,6 +47,8 @@ type Engine struct {
 
 	wakeMu          sync.Mutex
 	wakeActiveUntil time.Time
+	streamTurnFired bool
+	streamLastSig   string
 
 	confirmMu sync.Mutex
 	pending   *pendingConfirm
@@ -99,7 +102,22 @@ func (e *Engine) Run(ctx context.Context) error {
 		return fmt.Errorf("Mikrofon-Start fehlgeschlagen: %w", err)
 	}
 	defer e.audio.Stop()
-	e.audio.SetWakeVAD(e.cfg.WakeMode)
+
+	// Skydive-style background screen cache: newest frame is ALWAYS ready in RAM (0 ms capture stall).
+	e.capturer.StartBackgroundLoop(ctx, 350*time.Millisecond)
+
+	useRealtimeStream := e.cfg.WakeMode && e.cfg.STTProvider == "cf-nova3" && e.cfg.HasCloudflare()
+	var streamEvents <-chan stt.StreamEvent
+	if useRealtimeStream {
+		e.audio.SetWakeVAD(false)
+		e.audio.SetStreamEnabled(true)
+		e.stream = stt.NewStreamClient(e.cfg.CloudflareAccountID, e.cfg.CloudflareToken, e.cfg.Language)
+		streamEvents = e.stream.Events()
+		go e.stream.Run(ctx, e.audio.StreamPCM())
+	} else {
+		e.audio.SetStreamEnabled(false)
+		e.audio.SetWakeVAD(e.cfg.WakeMode)
+	}
 
 	if err := e.hooks.Start(); err != nil {
 		return fmt.Errorf("Globale Hotkeys fehlgeschlagen: %w", err)
@@ -118,13 +136,17 @@ func (e *Engine) Run(ctx context.Context) error {
 	wakeLabel := strings.ToUpper(e.cfg.WakeWord[:1]) + e.cfg.WakeWord[1:]
 	fmt.Printf("\n=== STURZFLUG + LUNO bereit (%s) ===\n", modeStr)
 	fmt.Printf("  Mikrofon:  %d Hz, %d Kanal/Kanäle\n", e.audio.SampleRate(), e.audio.Channels())
-	fmt.Printf("  STT:       %s (Deutsch)\n", e.cfg.STTProvider)
-	fmt.Printf("  Grounding: Win32 Fast-Path + Cloudflare %s (2-Stufen-Raster)\n", e.cfg.ClefModel)
-	fmt.Printf("  Planer:    %s\n", e.cfg.PlannerMode)
-	if e.cfg.WakeMode {
-		fmt.Printf("  Startwort: \"%s\" (z. B. \"%s, öffne Chrome\" oder erst \"%s\" sagen) | [F9] geht weiterhin optional\n", wakeLabel, wakeLabel, wakeLabel)
+	if useRealtimeStream {
+		fmt.Println("  Modus:     Skydive-Live-Stream (WebSocket interim_results — arbeitet schon WÄHREND du sprichst!)")
+	} else if e.cfg.WakeMode {
+		fmt.Printf("  Modus:     Startwort \"%s\" via %s\n", wakeLabel, e.cfg.STTProvider)
 	} else {
 		fmt.Println("  Modus:     Push-to-Talk ([F9 halten] zum Sprechen)")
+	}
+	fmt.Printf("  Grounding: Live-Frame-Cache (0 ms) + Win32 Fast-Path + Cloudflare %s\n", e.cfg.ClefModel)
+	fmt.Printf("  Planer:    %s\n", e.cfg.PlannerMode)
+	if e.cfg.WakeMode {
+		fmt.Printf("  Startwort: \"%s\" (z. B. \"%s, öffne Chrome\" oder \"%s, klick auf die Chatbox\") | [F9] geht optional\n", wakeLabel, wakeLabel, wakeLabel)
 	}
 	fmt.Println("  Hotkeys:   [Strg+Umschalt+F9] Live/Dry-Run | [Pause/Esc] Stopp | [Strg+C] Beenden")
 	fmt.Println()
@@ -133,8 +155,10 @@ func (e *Engine) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case sev := <-streamEvents:
+			e.handleStreamEvent(ctx, sev)
 		case utt := <-e.audio.Utterances():
-			if !e.cfg.WakeMode {
+			if !e.cfg.WakeMode || useRealtimeStream {
 				continue
 			}
 			ep := e.epoch.Add(1)
@@ -218,6 +242,121 @@ func (e *Engine) isWakeWindowOpen() bool {
 	ok := time.Now().Before(e.wakeActiveUntil)
 	e.wakeMu.Unlock()
 	return ok
+}
+
+func (e *Engine) handleStreamEvent(ctx context.Context, ev stt.StreamEvent) {
+	text := strings.TrimSpace(ev.Transcript)
+
+	// Reset per-turn deduplication once the speaker finishes a phrase (250 ms endpointing).
+	defer func() {
+		if ev.SpeechFinal {
+			e.wakeMu.Lock()
+			e.streamTurnFired = false
+			e.streamLastSig = ""
+			e.wakeMu.Unlock()
+		}
+	}()
+
+	if text == "" {
+		return
+	}
+
+	// Mid-speech instant cancel/barge-in ("stopp", "abbrechen", "halt") works even without repeating "Luno".
+	low := strings.ToLower(strings.Trim(text, ".!?,"))
+	if low == "stopp" || low == "stop" || low == "abbrechen" || low == "halt" {
+		e.epoch.Add(1)
+		e.hooks.SetPlanActive(false)
+		e.clearPendingConfirm()
+		e.closeWakeWindow()
+		fmt.Printf("[STREAM STOPP] %q\n", text)
+		e.overlay.SetStatus(win32.StateError, "GESTOPPT")
+		time.AfterFunc(800*time.Millisecond, e.refreshIdleHUD)
+		return
+	}
+
+	wake := router.ExtractWakeCommand(text, e.cfg.WakeWord)
+	cmdText := ""
+	if wake.Triggered {
+		// Light up Luno cyan-teal IMMEDIATELY mid-sentence as soon as "Luno" is heard!
+		e.overlay.SetStatus(win32.StateListening, "LUNO")
+		if wake.Command == "" {
+			if ev.IsFinal || ev.SpeechFinal {
+				fmt.Printf("[LUNO] Hört zu — sprich direkt weiter!\n")
+				e.openWakeWindow(6 * time.Second)
+			}
+			return
+		}
+		cmdText = wake.Command
+	} else if e.isWakeWindowOpen() {
+		cmdText = text
+	} else {
+		return
+	}
+
+	e.wakeMu.Lock()
+	alreadyFired := e.streamTurnFired
+	e.wakeMu.Unlock()
+	if alreadyFired {
+		return
+	}
+
+	dec := router.RouteGerman(cmdText, win32.MatchKnownApp)
+	if dec.Kind == router.ActionNone {
+		if ev.IsFinal || ev.SpeechFinal {
+			fmt.Printf("[LUNO] %q -> %s\n", cmdText, dec.Reason)
+			e.refreshIdleHUD()
+		}
+		return
+	}
+
+	// Skydive-style speculative mid-sentence firing:
+	// - Instant Tier-0 commands (open_app, open_url, scroll, hotkey, undo, click_at, cancel, confirm)
+	//   AND unambiguous click targets fire IMMEDIATELY while is_final=false!
+	// - Dictation ("schreib ...") and multi-step planner wait for is_final (250 ms endpoint) so words aren't cut off.
+	canFireMidSpeech := false
+	switch dec.Kind {
+	case router.ActionOpenApp, router.ActionOpenURL, router.ActionScroll, router.ActionHotkey,
+		router.ActionUndo, router.ActionClickAt, router.ActionCancel, router.ActionConfirm:
+		canFireMidSpeech = true
+	case router.ActionClickTarget:
+		// Fire mid-speech as soon as a complete target word is recognized
+		if len(strings.TrimSpace(dec.VisualTarget)) >= 4 {
+			canFireMidSpeech = true
+		}
+	}
+
+	if !ev.IsFinal && !ev.SpeechFinal && !canFireMidSpeech {
+		return
+	}
+
+	sig := fmt.Sprintf("%s:%s:%s:%s:%v", dec.Kind, dec.AppName, dec.URL, dec.VisualTarget, dec.Keys)
+	e.wakeMu.Lock()
+	if e.streamTurnFired || e.streamLastSig == sig {
+		e.wakeMu.Unlock()
+		return
+	}
+	e.streamTurnFired = true
+	e.streamLastSig = sig
+	e.wakeMu.Unlock()
+	e.closeWakeWindow()
+
+	tag := "FINAL"
+	if !ev.IsFinal {
+		tag = "LIVE-SOFORT"
+	}
+	fmt.Printf("[LUNO %s] %q -> %s\n", tag, cmdText, dec.Reason)
+
+	ep := e.epoch.Add(1)
+	tStart := ev.ReceivedAt
+	go func() {
+		if err := e.executeDecision(ctx, ep, dec, tStart); err != nil {
+			fmt.Printf("[FEHLER] %v\n", err)
+			e.overlay.SetStatus(win32.StateError, "FEHLER")
+			time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
+			return
+		}
+		e.refreshIdleHUD()
+	}()
 }
 
 func (e *Engine) handleWakeUtterance(ctx context.Context, ep uint64, utt win32.Utterance) {
@@ -500,7 +639,7 @@ func (e *Engine) groundAndClick(ctx context.Context, ep uint64, target, button s
 		return nil
 	}
 
-	frame, err := e.capturer.CaptureActiveMonitor()
+	frame, err := e.capturer.LatestFrame(900 * time.Millisecond)
 	if err != nil {
 		return fmt.Errorf("Screenshot fehlgeschlagen: %w", err)
 	}

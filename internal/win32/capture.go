@@ -4,11 +4,13 @@ package win32
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -75,11 +77,47 @@ type Capturer struct {
 	bits    unsafe.Pointer
 	bufW    int
 	bufH    int
+
+	latest atomic.Pointer[ScreenFrame]
 }
 
 // NewCapturer creates a new reusable desktop capturer.
 func NewCapturer() *Capturer {
 	return &Capturer{}
+}
+
+// StartBackgroundLoop continuously refreshes the latest monitor frame in RAM (Skydive-style),
+// so mid-sentence grounding has 0 ms capture latency.
+func (c *Capturer) StartBackgroundLoop(ctx context.Context, interval time.Duration) {
+	if interval < 150*time.Millisecond {
+		interval = 350 * time.Millisecond
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			if f, err := c.CaptureActiveMonitor(); err == nil && f != nil {
+				c.latest.Store(f)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+// LatestFrame returns the cached frame if fresher than maxAge, else captures synchronously.
+func (c *Capturer) LatestFrame(maxAge time.Duration) (*ScreenFrame, error) {
+	if f := c.latest.Load(); f != nil && time.Since(f.CapturedAt) <= maxAge {
+		return f, nil
+	}
+	f, err := c.CaptureActiveMonitor()
+	if err == nil && f != nil {
+		c.latest.Store(f)
+	}
+	return f, err
 }
 
 // Close releases all GDI resources.

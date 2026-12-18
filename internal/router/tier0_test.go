@@ -22,6 +22,8 @@ func TestRouteGermanTier0(t *testing.T) {
 		{"rückgängig", ActionUndo, ""},
 		{"mach das rückgängig", ActionUndo, ""},
 		{"öffne Chrome", ActionOpenApp, "chrome"},
+		{"öffne Chrome bitte sofort", ActionOpenApp, "chrome"},
+		{"Chrome bitte", ActionOpenApp, "chrome"},
 		{"Öffnen Chrome", ActionOpenApp, "chrome"},
 		{"Chrome öffnen", ActionOpenApp, "chrome"},
 		{"Chrome", ActionOpenApp, "chrome"},

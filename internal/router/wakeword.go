@@ -46,7 +46,7 @@ func ExtractWakeCommand(transcript, wakeWord string) WakeResult {
 	}
 	variants := wakeVariants(wakeWord)
 
-	// Tokenize with byte offsets so we preserve exact original casing/punctuation for the remaining command.
+	// Walk full UTF-8 word (treat internal apostrophes like "L'uno" as part of the token)
 	type tok struct {
 		clean string
 		start int
@@ -55,21 +55,6 @@ func ExtractWakeCommand(transcript, wakeWord string) WakeResult {
 	var toks []tok
 	i := 0
 	for i < len(raw) {
-		// Skip non-letter/digit separators
-		for i < len(raw) {
-			r := rune(raw[i])
-			if r >= 0x80 {
-				break
-			}
-			if unicode.IsLetter(r) || unicode.IsDigit(r) {
-				break
-			}
-			i++
-		}
-		if i >= len(raw) {
-			break
-		}
-		// Walk full UTF-8 word
 		runes := []rune(raw[i:])
 		if !unicode.IsLetter(runes[0]) && !unicode.IsDigit(runes[0]) {
 			i += len(string(runes[0]))
@@ -77,7 +62,11 @@ func ExtractWakeCommand(transcript, wakeWord string) WakeResult {
 		}
 		byteLen := 0
 		var b strings.Builder
-		for _, r := range runes {
+		for idxR, r := range runes {
+			if (r == '\'' || r == '’') && idxR > 0 && idxR+1 < len(runes) && unicode.IsLetter(runes[idxR+1]) {
+				byteLen += len(string(r))
+				continue
+			}
 			if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 				break
 			}
