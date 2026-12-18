@@ -1372,6 +1372,10 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 		Title:             fg.Title,
 		HasPasswordFields: fg.HasPasswordFields,
 	}).Blocked
+	// Open-window summaries are independent of the UIA snapshot;
+	// run them in parallel instead of serially after it.
+	openWinsCh := make(chan []win32.TopWindowSummary, 1)
+	go func() { openWinsCh <- win32.OpenWindowSummaries() }()
 	var uiaSnap win32.UIASnapshot
 	var uiaErr error
 	if !activeBlocked && fg.HWND != 0 {
@@ -1388,7 +1392,7 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 	// Collect ONLY non-sensitive process names of open background windows (never leak private titles or blocked active app).
 	var openWins []string
 	seenProc := map[string]bool{}
-	for _, w := range win32.OpenWindowSummaries() {
+	for _, w := range <-openWinsCh {
 		if activeBlocked && w.HWND == fg.HWND {
 			continue
 		}
@@ -1503,7 +1507,9 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 				time.Sleep(wait)
 			}
 		}
+		snapStart := time.Now()
 		screen := e.capturePlannerScreenContext(ctx)
+		snapMs := msSince(snapStart)
 		fingerprint := loopguard.Fingerprint(screen.screenCtx)
 		if j := decision.Judge(decision.Signals{Loop: guard.BeginPass(fingerprint), HasLoop: true}); j.Verdict == decision.Abort {
 			return fmt.Errorf("Aufgabe nach %d Durchläufen ohne Zielerreichung gestoppt (%s)", loopguard.DefaultMaxPasses, j.Reason)
@@ -1538,8 +1544,11 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 
 		// Bounded interaction budget so stale plans never execute late.
 		pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
+		planStart := time.Now()
 		steps, provider, err := e.planner.PlanWithScreen(pCtx, utterance, screen.screenCtx, recent)
+		planMs := msSince(planStart)
 		pCancel()
+		fmt.Printf("[LATENZ] pass=%d snapshot=%.0fms planer=%.0fms gesamt=%.0fms\n", pass, snapMs, planMs, msSince(tStart))
 		if err != nil {
 			if pass == 0 {
 				if fb := router.RouteGerman(utterance, win32.MatchKnownApp); fb.Kind == router.ActionInAppSearch {
@@ -1598,6 +1607,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		fmt.Printf("[PLAN] %d Schritt(e) via %s (UIA: %d Elemente)\n", len(steps), provider, len(screen.idMap))
 
 		wantReobserve := false
+		expectWindowSwitch := false
 		clickedBeforeType := false
 		lastClickedLabel := ""
 		for i, st := range steps {
@@ -1608,6 +1618,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 			fmt.Printf("  [%d/%d] %s", i+1, len(steps), st.Op)
 			switch st.Op {
 			case "open_app":
+				expectWindowSwitch = true
 				fmt.Printf(" (%s)\n", st.App)
 				if !e.dryRun.Load() {
 					if _, err := win32.OpenOrFocusApp(st.App); err != nil {
@@ -1619,6 +1630,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 				e.recordActionContext(utterance, router.Decision{Kind: router.ActionOpenApp, AppName: st.App, Reason: "Plan open_app"}, 0)
 
 			case "open_url":
+				expectWindowSwitch = true
 				fmt.Printf(" (%s)\n", st.URL)
 				if !e.dryRun.Load() {
 					if err := win32.OpenSafeURL(st.URL); err != nil {
@@ -1736,22 +1748,28 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		if !wantReobserve {
 			return nil
 		}
-		// Bounded cancellable readiness poll: wait up to 1.1s for a newly focused window to actually switch before re-snapshotting UIA.
-		waitUntil := time.Now().Add(1100 * time.Millisecond)
-		switched := false
-		for time.Now().Before(waitUntil) {
-			if e.isStale(ep) || ctx.Err() != nil {
-				return nil
+		// Reobserve settle, measured 2026-12-18: the old code polled
+		// up to 1.1 s for a window switch after EVERY reobserve, so
+		// same-window actions (click a video, open a menu) paid
+		// ~1.22 s of pure waiting per pass - a core part of the
+		// perceived 5 s reaction time. Only plans that switch
+		// windows (open_app/open_url) need the switch poll;
+		// same-window actions settle briefly and the next pass
+		// snapshot (post-action, fingerprint-checked) verifies.
+		if expectWindowSwitch {
+			waitUntil := time.Now().Add(1100 * time.Millisecond)
+			for time.Now().Before(waitUntil) {
+				if e.isStale(ep) || ctx.Err() != nil {
+					return nil
+				}
+				time.Sleep(50 * time.Millisecond)
+				if curFg, _ := win32.ForegroundSnapshot(); curFg.HWND != 0 && curFg.HWND != screen.hwnd {
+					time.Sleep(80 * time.Millisecond) // UIA tree settle
+					break
+				}
 			}
-			time.Sleep(90 * time.Millisecond)
-			if curFg, _ := win32.ForegroundSnapshot(); curFg.HWND != 0 && curFg.HWND != screen.hwnd {
-				switched = true
-				time.Sleep(120 * time.Millisecond) // allow Electron/Win32 UIA tree to settle
-				break
-			}
-		}
-		if !switched {
-			time.Sleep(120 * time.Millisecond)
+		} else {
+			time.Sleep(180 * time.Millisecond)
 		}
 	}
 	return nil

@@ -18,14 +18,28 @@
 #>
 param(
   [string]$TestDir = "C:\Users\info\sturzflug-test",
-  [string]$Exe = ""   # optional sturzflug.exe for doctor/--say checks
+  [string]$Exe = "",  # optional sturzflug.exe for doctor/--say checks
+  # Run only these sections (Notepad, Explorer, Edge, Switch, Exe).
+  # Empty = full suite. Targeted reruns steal focus for seconds
+  # instead of minutes: -Only Explorer
+  [string[]]$Only = @()
 )
 $ErrorActionPreference = "Continue"
 New-Item -ItemType Directory -Force $TestDir | Out-Null
 $results = @()
-function Add-Result($id, $name, $pass, $detail) {
-  $script:results += [ordered]@{ id=$id; name=$name; layer="real-window"; pass=[bool]$pass; detail="$detail" }
-  Write-Host ("{0} {1} {2} ({3})" -f $(if($pass){"PASS"}else{"FAIL"}), $id, $name, $detail)
+function Should-Run([string]$section) {
+  return ($Only.Count -eq 0 -or $Only -contains $section)
+}
+# Status: "pass", "fail" (Sturzflug/harness problem) or
+# "machine-finding" (this machine behaves differently, e.g. broken
+# .txt association / app chooser). A machine-finding is NOT a pass:
+# it keeps the suite from counting as green (exit code 3) without
+# blaming Sturzflug for the machine's configuration.
+function Add-Result($id, $name, $pass, $detail, [string]$status = "") {
+  if (-not $status) { $status = if ($pass) { "pass" } else { "fail" } }
+  $script:results += [ordered]@{ id=$id; name=$name; layer="real-window"; pass=[bool]$pass; status=$status; detail="$detail" }
+  $tag = switch ($status) { "pass" { "PASS" } "machine-finding" { "FINDING" } default { "FAIL" } }
+  Write-Host ("{0} {1} {2} ({3})" -f $tag, $id, $name, $detail)
 }
 
 Add-Type -AssemblyName UIAutomationClient
@@ -116,6 +130,85 @@ function Close-TestWindow($win) {
     $pat.Close()
   } catch { }
 }
+# Snapshot of top-level windows: hwnd -> "title|process". Used as a
+# delta baseline so ANY editor opening the test file is detected,
+# not only a Notepad tab.
+function Get-TopWindows {
+  $map = @{}
+  $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
+    [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($w in $wins) {
+    try {
+      $proc = (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName
+      $map[[int64]$w.Current.NativeWindowHandle] = "$($w.Current.Name)|$proc"
+    } catch { }
+  }
+  return $map
+}
+# Read-only evidence about the .txt association on this machine.
+# Never writes registry / default-app settings.
+function Get-TxtAssociation {
+  $progId = ""
+  try { $progId = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.txt\UserChoice' -ErrorAction Stop).ProgId } catch { }
+  if (-not $progId) {
+    try { $progId = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\.txt' -ErrorAction Stop).'(default)' } catch { }
+  }
+  $cmd = ""; $delegate = ""
+  if ($progId) {
+    try {
+      $k = Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\$progId\shell\open\command" -ErrorAction Stop
+      $cmd = $k.'(default)'; $delegate = $k.DelegateExecute
+    } catch { $cmd = "<no shell\open\command>" }
+  }
+  return "progId=$progId cmd=$cmd delegate=$delegate"
+}
+# Poll for evidence that opening the test file did something.
+# Returns $null (nothing happened) or an object with kind:
+#   opened            filename in a tab or window title, any app
+#   chooser           Windows app-chooser dialog appeared
+#   new-window        new window without the filename (recorded,
+#                     never counted as opened: no false green)
+function Wait-OpenEvidence($before, [string]$filePart, [int]$timeoutSec) {
+  $deadline = (Get-Date).AddSeconds($timeoutSec)
+  $newWin = $null
+  while ((Get-Date) -lt $deadline) {
+    $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
+      [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($w in $wins) {
+      $title = ""; $hwnd = [int64]0
+      try { $title = $w.Current.Name; $hwnd = [int64]$w.Current.NativeWindowHandle } catch { continue }
+      $isNew = -not $before.ContainsKey($hwnd)
+      # App chooser (DE/EN titles). Checked before "opened": the
+      # chooser can contain the filename without opening anything.
+      if ($title -match 'Wie soll diese Datei|How do you want to open|Open with|Oeffnen mit') {
+        return [pscustomobject]@{ kind="chooser"; via="title"; title=$title; hwnd=$hwnd; win=$w; isNew=$isNew }
+      }
+      if ($title -like "*$filePart*") {
+        return [pscustomobject]@{ kind="opened"; via="window-title"; title=$title; hwnd=$hwnd; win=$w; isNew=$isNew }
+      }
+      # Tab scan only where plausible (editor-ish or new windows),
+      # scanning every descendant of every window is too slow to poll.
+      if ($isNew -or $title -match 'Notepad|Editor|Code|bericht') {
+        $tab = Find-El $w $filePart "TabItem"
+        if ($tab) {
+          return [pscustomobject]@{ kind="opened"; via="tab"; title=$title; hwnd=$hwnd; win=$w; isNew=$isNew }
+        }
+        if ($isNew -and $title -and -not $newWin) {
+          # Remember, but keep polling: the real editor window may
+          # still be starting (AppX cold start) behind a splash or
+          # chooser. Only reported if nothing better shows up.
+          $proc = (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName
+          if ($proc -match 'OpenWith') {
+            return [pscustomobject]@{ kind="chooser"; via="process"; title=$title; hwnd=$hwnd; win=$w; isNew=$isNew }
+          }
+          $newWin = [pscustomobject]@{ kind="new-window"; via="delta"; title=$title; hwnd=$hwnd; win=$w; isNew=$true }
+        }
+      }
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  return $newWin
+}
 
 # ---------- R0: session + monitors ----------
 $sess = (Get-Process -Id $PID).SessionId
@@ -123,6 +216,7 @@ $screens = [System.Windows.Forms.Screen]::AllScreens
 $monDetail = ($screens | ForEach-Object { "$($_.DeviceName) $($_.Bounds.X),$($_.Bounds.Y) $($_.Bounds.Width)x$($_.Bounds.Height) primary=$($_.Primary)" }) -join "; "
 Add-Result "real-session" "Interaktive Session + Monitore" ($sess -ne 0 -and $screens.Count -ge 1) "session=$sess monitors=$($screens.Count) $monDetail"
 
+if (Should-Run "Notepad") {
 # ---------- R1: Notepad type + undo ----------
 $noteFile = Join-Path $TestDir "SFTEST-notepad.txt"
 "" | Out-File $noteFile -Encoding utf8
@@ -217,44 +311,73 @@ if ($dlg) {
   $no = Find-El $dlg "Nicht speichern" "Button"
   if ($no) { Click-El $no; Start-Sleep -Milliseconds 600 }
 }
+} # end Notepad sections
 
+if (Should-Run "Explorer") {
 # ---------- R4: Explorer open test folder + file ----------
 $expFile = Join-Path $TestDir "SFTEST-bericht.txt"
 "SFTEST Bericht" | Out-File $expFile -Encoding utf8
+$assoc = Get-TxtAssociation   # read-only evidence, no registry writes
 Start-Process explorer.exe -ArgumentList $TestDir | Out-Null
 $exp = Find-Window "sturzflug-test"
 $fileEl = if ($exp) { Find-El $exp "SFTEST-bericht" } else { $null }
-Add-Result "real-explorer" "Explorer: Testordner + Datei sichtbar" ([bool]$fileEl) "window=$([bool]$exp) file=$([bool]$fileEl)"
+Add-Result "real-explorer" "Explorer: Testordner + Datei sichtbar" ([bool]$fileEl) "window=$([bool]$exp) file=$([bool]$fileEl) assoc=[$assoc]"
 if ($fileEl) {
+  # Baseline BEFORE the open attempt: delta detection catches any
+  # editor window/tab, an app chooser, or provably nothing.
+  $before = Get-TopWindows
   $fgOk = Ensure-Foreground $exp
   try { $fileEl.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() } catch { }
   Start-Sleep -Milliseconds 400
-  Click-El $fileEl; Start-Sleep -Milliseconds 400
+  # No extra click here: clicking an already-selected Explorer item
+  # can start rename mode, and Enter then commits the rename
+  # instead of opening the file (suspected flake in the old run).
   [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
-  Start-Sleep -Seconds 2
-  # Fallback: shell association open (double-click/Enter is flaky
-  # in Explorer detail view; the chain file->app is what counts).
-  $preTab = $null
-  $allW = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
-    [System.Windows.Automation.Condition]::TrueCondition)
-  foreach ($w in $allW) { if (Find-El $w "SFTEST-bericht" "TabItem") { $preTab = $true; break } }
-  if (-not $preTab) { Start-Process $expFile }
-  Start-Sleep -Seconds 3
-  # Win11 Notepad opens files as tabs in the running instance.
-  $noteWin = $null; $tab = $null
-  $allWins = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
-    [System.Windows.Automation.Condition]::TrueCondition)
-  foreach ($w in $allWins) {
-    $t = Find-El $w "SFTEST-bericht" "TabItem"
-    if ($t) { $noteWin = $w; $tab = $t; break }
-    if ($w.Current.Name -like "*SFTEST-bericht*") { $noteWin = $w; $tab = $w; break }
+  $ev = Wait-OpenEvidence $before "SFTEST-bericht" 8
+  $path = "enter"; $shellErr = ""
+  if (-not $ev -or $ev.kind -eq "new-window") {
+    # Fallback: shell association open, same path a double-click
+    # takes. If even this opens nothing / a chooser, the machine's
+    # .txt association is the finding, not Sturzflug.
+    $path = "shell-open"
+    try { Start-Process $expFile -ErrorAction Stop }
+    catch { $shellErr = $_.Exception.Message }
+    $ev2 = Wait-OpenEvidence $before "SFTEST-bericht" 12
+    if ($ev2) { $ev = $ev2 }
   }
-  Add-Result "real-explorer-open" "Explorer: Datei oeffnen (Notepad-Tab)" ([bool]$tab) "tab=$([bool]$tab)"
-  if ($noteWin) { Close-TestTab $noteWin "SFTEST-bericht" }
+  if ($ev -and $ev.kind -eq "opened") {
+    Add-Result "real-explorer-open" "Explorer: Datei oeffnen (Editor-Fenster/-Tab)" $true "path=$path via=$($ev.via) window='$($ev.title)' newWindow=$($ev.isNew) assoc=[$assoc]"
+    # Cleanup: only our own tab, or a window this run created.
+    # A pre-existing editor window is never closed wholesale.
+    $tabEl = Find-El $ev.win "SFTEST-bericht" "TabItem"
+    if ($tabEl) {
+      # Enter + shell-open fallback can each have opened a tab;
+      # close every SFTEST-bericht tab this run may have created.
+      foreach ($i in 1..3) {
+        if (-not (Find-El $ev.win "SFTEST-bericht" "TabItem")) { break }
+        Close-TestTab $ev.win "SFTEST-bericht"
+      }
+    }
+    elseif ($ev.isNew) { Close-TestWindow $ev.win }
+    else { Write-Host "cleanup: SFTEST-bericht left open in pre-existing window '$($ev.title)' (not closing a shared app)" }
+  } elseif ($ev -and $ev.kind -eq "chooser") {
+    Add-Result "real-explorer-open" "Explorer: Datei oeffnen (Editor-Fenster/-Tab)" $false "APP-CHOOSER statt Editor: path=$path via=$($ev.via) window='$($ev.title)' assoc=[$assoc] - .txt-Zuordnung dieser Maschine klaeren, kein Sturzflug-Fehler" "machine-finding"
+    # Dismiss WITHOUT choosing: Esc changes no default app.
+    Ensure-Foreground $ev.win | Out-Null
+    [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+    Start-Sleep -Milliseconds 600
+  } elseif ($ev -and $ev.kind -eq "new-window") {
+    Add-Result "real-explorer-open" "Explorer: Datei oeffnen (Editor-Fenster/-Tab)" $false "Neues Fenster ohne Dateiname im Titel: path=$path window='$($ev.title)' assoc=[$assoc] shellErr=$shellErr - nicht als geoeffnet gewertet" "machine-finding"
+    Close-TestWindow $ev.win
+  } else {
+    Add-Result "real-explorer-open" "Explorer: Datei oeffnen (Editor-Fenster/-Tab)" $false "NICHTS geoeffnet (Enter + Shell-Open, 20s Polling): assoc=[$assoc] shellErr=$shellErr - .txt-Zuordnung dieser Maschine, kein Sturzflug-Fehler" "machine-finding"
+  }
 }
 Close-TestWindow $exp
 Start-Sleep -Milliseconds 600
+} # end Explorer section
 
+if (Should-Run "Edge") {
 # ---------- R5: Edge local form fill (never submit) + tab switch ----------
 $formHtml = Join-Path $TestDir "SFTEST-form.html"
 @"
@@ -322,7 +445,9 @@ if (Test-Path $edge) {
 } else {
   Add-Result "real-form-fill" "Edge-Formular ausfuellen (lokal)" $false "msedge.exe not found"
 }
+} # end Edge section
 
+if (Should-Run "Switch") {
 # ---------- R6: window-switch detection (abort_stale basis) ----------
 Start-Process notepad.exe -ArgumentList $noteFile | Out-Null
 $note2 = Find-Window "SFTEST-notepad" 15
@@ -332,9 +457,10 @@ $fg2 = [SF]::GetForegroundWindow()
 $noteHwnd = if ($note2) { [IntPtr]$note2.Current.NativeWindowHandle } else { [IntPtr]::Zero }
 Add-Result "real-window-switch" "Fensterwechsel erkennbar (HWND)" ($fg2 -eq $noteHwnd -and $noteHwnd -ne [IntPtr]::Zero) "fgIsNotepad=$($fg2 -eq $noteHwnd) changed=$($fg1 -ne $fg2)"
 if ($note2) { Close-TestTab $note2 "SFTEST-notepad" }
+} # end Switch section
 
 # ---------- R7: sturzflug.exe doctor + --say dry-run (optional) ----------
-if ($Exe -and (Test-Path $Exe)) {
+if ((Should-Run "Exe") -and $Exe -and (Test-Path $Exe)) {
   $doctor = & $Exe doctor --ping=false 2>&1 | Out-String
   Add-Result "real-exe-doctor" "sturzflug doctor (ohne Cloud-Ping)" ($doctor -match "Display") (($doctor -split "`n" | Select-Object -First 3) -join " | ")
   $say = & $Exe --dry-run --live off --no-overlay --say "Luno, oeffne den Explorer" 2>&1 | Out-String
@@ -344,12 +470,17 @@ if ($Exe -and (Test-Path $Exe)) {
 # Restore focus to whatever Klaus had open before the harness ran.
 if ($fgBefore -ne [IntPtr]::Zero) { [SF]::SetForegroundWindow($fgBefore) | Out-Null }
 
-$passed = @($results | Where-Object { $_.pass }).Count
+$passed = @($results | Where-Object { $_.status -eq "pass" }).Count
+$failed = @($results | Where-Object { $_.status -eq "fail" }).Count
+$findings = @($results | Where-Object { $_.status -eq "machine-finding" }).Count
 $summary = [ordered]@{
   at = (Get-Date -Format o); session = $sess
-  total = $results.Count; passed = $passed; failed = $results.Count - $passed
+  total = $results.Count; passed = $passed; failed = $failed; machineFindings = $findings
   results = $results
 }
 $summary | ConvertTo-Json -Depth 5 | Out-File (Join-Path $TestDir "harness-results.json") -Encoding utf8
-Write-Host "real-window: $passed/$($results.Count) passed"
-if ($passed -lt $results.Count) { exit 1 }
+Write-Host "real-window: $passed/$($results.Count) passed, $failed failed, $findings machine-finding(s)"
+# Exit 1 = real failure. Exit 3 = no failure, but machine findings
+# keep the suite from counting as fully green. Exit 0 = all green.
+if ($failed -gt 0) { exit 1 }
+if ($findings -gt 0) { exit 3 }

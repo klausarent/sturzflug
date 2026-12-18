@@ -95,6 +95,9 @@ type LocalSelector struct {
 	ollamaURL string
 	model     string
 	client    *http.Client
+	// discovered guards the one-time model discovery after a 404
+	// (configured model not installed), see ollama.go.
+	discovered bool
 }
 
 // NewLocalSelector constructs a local Ollama constrained-enum selector.
@@ -189,6 +192,13 @@ func (s *LocalSelector) classifyWithClient(ctx context.Context, client *http.Cli
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode == http.StatusNotFound && !s.discovered {
+		s.discovered = true
+		if found, derr := discoverOllamaModel(ctx, client, s.ollamaURL, s.model); derr == nil && found != s.model {
+			s.model = found
+			return s.classifyWithClient(ctx, client, utterance, isBrowserFocused)
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return SelectorResult{}, fmt.Errorf("Ollama selector HTTP %d", resp.StatusCode)
 	}
