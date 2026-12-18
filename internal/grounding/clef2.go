@@ -539,6 +539,15 @@ func drawGridText(img *image.RGBA, x, y, scale int, s string, col color.RGBA) {
 	}
 }
 
+// EncodeFrameJPEG downscales an RGBA screenshot within maxW×maxH and encodes it as JPEG.
+func EncodeFrameJPEG(src *image.RGBA, maxW, maxH, quality int) ([]byte, error) {
+	if src == nil {
+		return nil, errors.New("leeres Bild")
+	}
+	scaled := downscaleCopy(src, maxW, maxH)
+	return encodeJPEG(scaled, quality)
+}
+
 func downscaleCopy(src *image.RGBA, maxW, maxH int) *image.RGBA {
 	sb := src.Bounds()
 	sw, sh := sb.Dx(), sb.Dy()

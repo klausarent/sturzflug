@@ -113,8 +113,11 @@ func New(cfg config.Config) *Engine {
 	return e
 }
 
-// Run starts audio, hooks, live WebSocket stream, background frame cache, and Luno avatar overlay until ctx is cancelled.
+// Run starts audio, hooks, Gemini Live (or Cloudflare fallback), background frame cache, and Luno avatar overlay until ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
+	if e.cfg.UseGeminiLive() {
+		return e.runGeminiLive(ctx)
+	}
 	win32.EnablePerMonitorDPIV2()
 	defer e.capturer.Close()
 
@@ -177,23 +180,43 @@ func (e *Engine) Run(ctx context.Context) error {
 	if e.cfg.WakeMode {
 		fmt.Printf("  Startwort: \"%s\" (z. B. \"%s, öffne Chrome\" oder \"%s, klick auf die Chatbox\") | [F9] geht optional\n", wakeLabel, wakeLabel, wakeLabel)
 	}
-	fmt.Println("  Hotkeys:   [Strg+Umschalt+F9] Live/Dry-Run | [Pause/Esc] Stopp | [Strg+C] Beenden")
+	fmt.Println("  Hotkeys:   [Strg+Umschalt+M] Stumm/Freihand | [Strg+Umschalt+F9] Live/Dry-Run | [Pause/Esc] Stopp | [Strg+C] Beenden")
 	fmt.Println()
 
+	classicMuted := false
 	for {
 		select {
 		case <-ctx.Done():
 			e.cancelActiveTurn()
 			return nil
 		case sev := <-streamEvents:
+			if classicMuted {
+				continue
+			}
 			e.handleStreamEvent(ctx, sev)
 		case utt := <-e.audio.Utterances():
-			if !e.cfg.WakeMode || useRealtimeStream {
+			if !e.cfg.WakeMode || useRealtimeStream || classicMuted {
 				continue
 			}
 			go e.handleWakeUtterance(ctx, utt)
 		case ev := <-e.hooks.Events():
 			switch ev {
+			case win32.EventToggleMute:
+				classicMuted = !classicMuted
+				if classicMuted {
+					e.audio.SetWakeVAD(false)
+					e.audio.SetStreamEnabled(false)
+					fmt.Println("[MIKROFON] STUMM (nur [F9 halten] aktiv — 0 Hintergrund-Audio).")
+					e.overlay.SetStatus(win32.StatePrivacyPaused, "STUMM")
+				} else {
+					if useRealtimeStream {
+						e.audio.SetStreamEnabled(true)
+					} else {
+						e.audio.SetWakeVAD(e.cfg.WakeMode)
+					}
+					fmt.Println("[MIKROFON] FREIHAND aktiv.")
+					e.refreshIdleHUD()
+				}
 			case win32.EventPTTDown:
 				e.cancelActiveTurn()
 				e.hooks.SetPlanActive(false)

@@ -84,11 +84,13 @@ Verwendung:
   sturzflug version              Zeigt Version und Build-Info
 
 Optionen für run:
+  --live <modus>          Multimodaler Live-Modus: auto (Standard: Gemini Live falls GEMINI_API_KEY da), gemini, off
+  --live-model <modell>   Gemini-Live-Modell (Standard: models/gemini-4-live)
   --wake-word <wort>      Startwort (Standard: luno)
-  --ptt                   Nur Push-to-Talk (F9) statt dauerhaftem Startwort
+  --ptt                   Nur Push-to-Talk (F9) statt dauerhaftem Startwort (0 Hintergrund-Audio)
   --say "<text>"          Reproduzierbarer Streaming-Test (Wort für Wort, "..." = Pause)
-  --stt <provider>        STT-Provider (cf-nova3, cf-whisper, openai-compat)
-  --local-selector <mod>  Lokaler 104-ms-Qwen-Entscheider: shadow (Standard), active, off
+  --stt <provider>        Classic-STT-Provider (cf-whisper, cf-nova3, openai-compat)
+  --local-selector <mod>  Lokaler Qwen-Entscheider im Classic-Modus: active, shadow, off
   --dry-run               Simulationsmodus (zeigt Ziele & Klicks, klickt aber nicht)
   --no-overlay            Ohne Luno-Avatar-Overlay starten
   --no-privacy-guard      Passwortmanager-Schutz deaktivieren
@@ -104,8 +106,10 @@ func runAssistant(args []string) error {
 	pttOnly := fs.Bool("ptt", false, "Nur F9 Push-to-Talk statt Startwort Luno")
 	wakeWord := fs.String("wake-word", "", "Eigenes Startwort (Standard: luno)")
 	sayScript := fs.String("say", "", "Simuliert Live-Sprache Wort für Wort (\"...\" = Satzpause)")
-	sttFlag := fs.String("stt", "", "STT-Provider überschreiben (cf-nova3, cf-whisper, openai-compat)")
-	selFlag := fs.String("local-selector", "", "Lokaler Qwen-Entscheider (shadow, active, off)")
+	sttFlag := fs.String("stt", "", "STT-Provider überschreiben (cf-whisper, cf-nova3, openai-compat)")
+	selFlag := fs.String("local-selector", "", "Lokaler Qwen-Entscheider (active, shadow, off)")
+	liveFlag := fs.String("live", "", "Multimodaler Live-Modus (auto, gemini, off)")
+	liveModelFlag := fs.String("live-model", "", "Gemini-Live-Modell (Standard: models/gemini-4-live)")
 	cfgPath := fs.String("config", "", "Pfad zur config.json")
 	_ = fs.Parse(args)
 
@@ -134,6 +138,12 @@ func runAssistant(args []string) error {
 	if strings.TrimSpace(*selFlag) != "" {
 		cfg.LocalSelectorMode = strings.TrimSpace(*selFlag)
 	}
+	if strings.TrimSpace(*liveFlag) != "" {
+		cfg.LiveMode = strings.TrimSpace(*liveFlag)
+	}
+	if strings.TrimSpace(*liveModelFlag) != "" {
+		cfg.GeminiLiveModel = strings.TrimSpace(*liveModelFlag)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -143,9 +153,13 @@ func runAssistant(args []string) error {
 		return eng.SimulateSay(ctx, strings.TrimSpace(*sayScript))
 	}
 
-	if !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {
+	if strings.EqualFold(cfg.LiveMode, "gemini") && !cfg.HasGemini() {
+		fmt.Println("Hinweis: --live gemini gewählt, aber GEMINI_API_KEY fehlt.")
+		return fmt.Errorf("GEMINI_API_KEY fehlt")
+	}
+	if !cfg.UseGeminiLive() && !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {
 		fmt.Println("Hinweis: Noch kein Cloudflare Workers AI Token konfiguriert.")
-		fmt.Println("Führe einmal 'sturzflug setup' aus oder setze STURZFLUG_CF_ACCOUNT_ID + STURZFLUG_CF_TOKEN.")
+		fmt.Println("Führe einmal 'sturzflug setup' aus oder setze STURZFLUG_CF_ACCOUNT_ID + STURZFLUG_CF_TOKEN (oder GEMINI_API_KEY).")
 		return fmt.Errorf("Cloudflare-Zugangsdaten fehlen")
 	}
 
@@ -204,12 +218,17 @@ func runDoctor(args []string) error {
 			len(uSnap.Elements), uSnap.LatencyMs, uSnap.HasPassword)
 	}
 
-	// Config & Cloudflare status (NEVER prints token!)
+	// Config & Gemini / Cloudflare status (NEVER prints keys or tokens!)
+	if cfg.HasGemini() {
+		fmt.Printf("[OK] Gemini Live:   Key geladen (Modus: %s, Modell: %s)\n", cfg.LiveMode, cfg.GeminiLiveModel)
+	} else {
+		fmt.Println("[INFO] Gemini Live: Kein GEMINI_API_KEY — nutzt Cloudflare-Modus")
+	}
 	if cfg.HasCloudflare() {
 		fmt.Printf("[OK] Cloudflare:    Account %s...%s + Token geladen\n",
 			cfg.CloudflareAccountID[:6], cfg.CloudflareAccountID[len(cfg.CloudflareAccountID)-4:])
 	} else {
-		fmt.Println("[FEHLER] Cloudflare: Account-ID oder Token fehlt -> 'sturzflug setup' ausführen")
+		fmt.Println("[INFO] Cloudflare:  Account-ID oder Token fehlt (optional im Gemini-Live-Modus)")
 	}
 
 	// Local Ollama check

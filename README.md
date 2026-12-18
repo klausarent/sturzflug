@@ -9,7 +9,7 @@ Sag **„Luno, öffne Chrome“** oder zuerst **„Luno“** und dann deinen Bef
 ## Was Sturzflug anders macht
 
 - **Eine Datei, sofort startklar:** Herunterladen, entpacken, einmal `sturzflug setup` ausführen, fertig. Läuft auch auf Notebooks ohne dedizierte Grafikkarte.
-- **Ein einziger API-Token reicht:** Über Cloudflare Workers AI laufen deutsche Spracherkennung (`@cf/deepgram/nova-3`, Fallback `@cf/openai/whisper-large-v3-turbo`), visuelles Grounding (`@cf/cloudflare/clef-2`) und der Cloud-Planer (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) mit demselben Token. Wer lokal ein Ollama-Modell (`qwen2.5:3b`) oder einen OpenAI-kompatiblen Whisper-Server betreibt, kann beides direkt einbinden.
+- **Multimodaler `Gemini Live`-Modus + 1-Token-Cloudflare-Modus:** Liegt ein `GEMINI_API_KEY` vor, streamt Sturzflug Audio direkt in **Gemini 4 Live** (`--live auto`), der live UIA-Elemente + Bildschirmfoto abruft und direkt Desktop-Tools (`click_id`, `open_app`, `type_text`, `hotkey`, `scroll`) ausführt — ganz ohne Regex-Sonderfälle. Ohne Gemini-Key läuft alles über einen einzigen Cloudflare Workers AI Token (`@cf/openai/whisper-large-v3-turbo`, `@cf/cloudflare/clef-2`, `@cf/meta/llama-3.3-70b-instruct-fp8-fast`). Wer lokal ein Ollama-Modell (`qwen2.5:3b`) oder einen OpenAI-kompatiblen Whisper-Server betreibt, kann beides direkt einbinden.
 - **Deutsch von Grund auf:** Gesprochene Domains (*„geh auf heise punkt de“*), Direktsuchen (*„such auf YouTube nach …“*), Umlaut-sicheres Tippen (`ä, ö, ü, ß`), Ortsbezüge am Mauszeiger (*„klick hier“*, *„dort drüben“*, *„das da“*) und *„rückgängig“* mit Aktionsprotokoll.
 - **Dreistufiges Grounding (`Win32` → `UIA` → `Clef-2`) & Live-UIA-Planer:** Standard-Controls und beschriftete Electron-/Browser-Felder findet Sturzflug direkt lokal per Win32 oder Windows UI-Automation (`58–70 ms`, 0 Cloud-Tokens). Bei freien oder mehrstufigen Aufträgen sieht der Planer die durchnummerierten UIA-Elemente des aktiven Fensters plus die offenen Apps und klickt direkt per Element-ID (`click_id`) oder beobachtet nach einem App-Wechsel einmalig neu (`reobserve`). Erst bei unbeschrifteten Icons oder Canvas-Flächen greift das zweistufige `Clef-2`-Raster (`8×5` grob, `5×5` fein).
 - **Privat-Schutz ab Werk:** Sobald ein Passwortmanager (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`), Windows-Sicherheit, ein Inkognito-Fenster, ein Win32-Passwortfeld (`ES_PASSWORD`) oder ein UIA-Passwortfeld im Vordergrund steht, blockiert Sturzflug den Screenshot-Upload automatisch.
@@ -55,7 +55,8 @@ Gemessen auf einem Windows-11-Laptop (`3200×2000`, 200 % DPI, HDR aktiv) mit `s
 |---|---|
 | **„Luno, …“** sagen | Freihändig direkt ausführen (z. B. *„Luno, öffne Chrome“*) |
 | **„Luno“** sagen (Pause) | Luno leuchtet türkis und hört 8 Sekunden aktiv auf den nächsten Befehl |
-| `F9` gedrückt halten | Optionales Push-to-Talk (ohne Startwort; Taste wird abgefangen) |
+| `F9` gedrückt halten | Optionales Push-to-Talk (funktioniert auch im Stumm-Modus; Taste wird abgefangen) |
+| `Strg + Umschalt + M` | Mikrofon sofort stummschalten / Freihand umschalten (0 Hintergrund-Audio im Stumm-Modus) |
 | `Strg + Umschalt + F9` | Zwischen Live-Modus und Dry-Run umschalten |
 | `Pause` oder `Esc` | Laufenden Plan sofort abbrechen |
 | Eigene Mausbewegung | Bricht mehrstufige Pläne sofort ab (User-Takeover) |

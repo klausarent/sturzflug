@@ -30,6 +30,7 @@ const (
 	vkEscape  = 0x1B
 	vkPause   = 0x13
 	vkF9      = 0x78
+	vkM       = 0x4D
 	vkShift   = 0x10
 	vkControl = 0x11
 )
@@ -88,6 +89,7 @@ const (
 	EventPTTUp
 	EventPanicStop
 	EventToggleDryRun
+	EventToggleMute
 	EventUserTakeover
 )
 
@@ -101,6 +103,7 @@ type HookManager struct {
 	activePlan atomic.Bool
 	pttHeld    atomic.Bool
 	toggleHeld atomic.Bool
+	muteHeld   atomic.Bool
 	hasAnchor  atomic.Bool
 	anchorX    atomic.Int32
 	anchorY    atomic.Int32
@@ -274,6 +277,22 @@ func lowLevelKeyboardProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 			}
 		}
 		return 1 // Swallow F9
+	}
+
+	// Ctrl+Shift+M = Instant Mute / Unmute microphone (privacy toggle when family/others are in the room).
+	if info.vkCode == vkM {
+		ctrl := isKeyDown(vkControl)
+		shift := isKeyDown(vkShift)
+		if isUp {
+			if mgr.muteHeld.Swap(false) {
+				return 1
+			}
+		} else if isDown && ctrl && shift {
+			if !mgr.muteHeld.Swap(true) {
+				mgr.emit(EventToggleMute)
+			}
+			return 1
+		}
 	}
 
 	// Pause key = immediate Panic Stop (also Esc while a plan is running).

@@ -14,6 +14,11 @@ type Config struct {
 	CloudflareAccountID string `json:"cloudflare_account_id"`
 	CloudflareToken     string `json:"cloudflare_token"`
 
+	// Gemini Live native multimodal mode ("auto" = use Gemini Live if GEMINI_API_KEY is present, "gemini", or "off")
+	LiveMode        string `json:"live_mode"`
+	GeminiAPIKey    string `json:"gemini_api_key,omitempty"`
+	GeminiLiveModel string `json:"gemini_live_model,omitempty"`
+
 	// STTProvider: "cf-nova3" (default), "cf-whisper", or "openai-compat" (local whisper server)
 	STTProvider string `json:"stt_provider"`
 	STTBaseURL  string `json:"stt_base_url,omitempty"`
@@ -50,6 +55,8 @@ type Config struct {
 // Default returns sensible German-first defaults for Windows 11.
 func Default() Config {
 	return Config{
+		LiveMode:          "auto",
+		GeminiLiveModel:   "models/gemini-4-live",
 		STTProvider:       "cf-whisper",
 		STTModel:          "@cf/openai/whisper-large-v3-turbo",
 		Language:          "de",
@@ -126,6 +133,15 @@ func Load(customPath string) (Config, error) {
 	if v := lookup("STURZFLUG_CF_TOKEN", "CLOUDFLARE_WINDIVE_AI_TOKEN", "CLOUDFLARE_API_TOKEN"); v != "" {
 		cfg.CloudflareToken = v
 	}
+	if v := lookup("STURZFLUG_LIVE_MODE"); v != "" {
+		cfg.LiveMode = v
+	}
+	if v := lookup("STURZFLUG_GEMINI_API_KEY", "GEMINI_API_KEY"); v != "" {
+		cfg.GeminiAPIKey = v
+	}
+	if v := lookup("STURZFLUG_GEMINI_LIVE_MODEL"); v != "" {
+		cfg.GeminiLiveModel = v
+	}
 	if v := lookup("STURZFLUG_STT_PROVIDER"); v != "" {
 		cfg.STTProvider = v
 	}
@@ -147,6 +163,12 @@ func Load(customPath string) (Config, error) {
 
 	// Normalize empty fields back to defaults.
 	def := Default()
+	if strings.TrimSpace(cfg.LiveMode) == "" {
+		cfg.LiveMode = def.LiveMode
+	}
+	if strings.TrimSpace(cfg.GeminiLiveModel) == "" {
+		cfg.GeminiLiveModel = def.GeminiLiveModel
+	}
 	if strings.TrimSpace(cfg.STTProvider) == "" {
 		cfg.STTProvider = def.STTProvider
 	}
@@ -212,6 +234,23 @@ func Save(cfg Config, customPath string) (string, error) {
 // HasCloudflare returns true when both AccountID (32 hex chars) and Token are configured.
 func (c Config) HasCloudflare() bool {
 	return IsValidAccountID(c.CloudflareAccountID) && strings.TrimSpace(c.CloudflareToken) != ""
+}
+
+// HasGemini returns true when a Gemini API key is configured for native Gemini Live mode.
+func (c Config) HasGemini() bool {
+	return strings.TrimSpace(c.GeminiAPIKey) != ""
+}
+
+// UseGeminiLive reports whether Sturzflug should start in native multimodal Gemini Live mode.
+func (c Config) UseGeminiLive() bool {
+	switch strings.ToLower(strings.TrimSpace(c.LiveMode)) {
+	case "gemini", "live", "on":
+		return c.HasGemini()
+	case "off", "cloudflare", "classic":
+		return false
+	default: // "auto": prefer native Gemini Live whenever GEMINI_API_KEY is available
+		return c.HasGemini()
+	}
 }
 
 // IsValidAccountID validates a 32-character hexadecimal Cloudflare account ID.
