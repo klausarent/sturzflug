@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,8 +15,11 @@ import (
 	"time"
 
 	"github.com/klausarent/sturzflug/internal/config"
+	"github.com/klausarent/sturzflug/internal/conversation"
+	"github.com/klausarent/sturzflug/internal/decision"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/journal"
+	"github.com/klausarent/sturzflug/internal/loopguard"
 	"github.com/klausarent/sturzflug/internal/planner"
 	"github.com/klausarent/sturzflug/internal/privacy"
 	"github.com/klausarent/sturzflug/internal/router"
@@ -48,6 +52,7 @@ type Engine struct {
 	planner  *planner.Planner
 	selector *planner.LocalSelector
 	journal  *journal.Journal
+	convo    *conversation.Store
 
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
@@ -109,6 +114,21 @@ func New(cfg config.Config) *Engine {
 		selector: planner.NewLocalSelector(cfg.OllamaURL, cfg.OllamaModel),
 		journal:  journal.New(32),
 	}
+	// Local conversation memory (chat/goal history). Failure to load must
+	// never block startup: fall back to a memory-only store.
+	convo, err := conversation.New(conversation.Options{
+		Path:       cfg.ConversationFilePath(),
+		Enabled:    cfg.ConversationMemory,
+		ClarifyTTL: time.Duration(cfg.ConversationClarifyTTLSeconds) * time.Second,
+	})
+	if err != nil {
+		fmt.Printf("[KONTEXT] Gesprächsgedächtnis nicht geladen (%v) — nur Sitzung\n", err)
+		convo, _ = conversation.New(conversation.Options{
+			Enabled:    cfg.ConversationMemory,
+			ClarifyTTL: time.Duration(cfg.ConversationClarifyTTLSeconds) * time.Second,
+		})
+	}
+	e.convo = convo
 	e.dryRun.Store(cfg.DryRun)
 	return e
 }
@@ -505,7 +525,7 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 			}
 		}
 		// Never run extra clauses after deferring to Planner or cancelling/confirming.
-		if dec.Kind == router.ActionNeedsPlan || dec.Kind == router.ActionCancel || dec.Kind == router.ActionConfirm || dec.Destructive {
+		if dec.Kind == router.ActionNeedsPlan || dec.Kind == router.ActionCancel || dec.Kind == router.ActionConfirm || dec.Kind == router.ActionClarify || dec.Destructive {
 			break
 		}
 	}
@@ -590,6 +610,60 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 			}
 			// Explicit correction word that couldn't be resolved -> abstain safely instead of falling through.
 			return router.Decision{Kind: router.ActionNone, Reason: "Korrektur ohne klares Ziel"}
+		}
+	}
+
+	// 2a. Pending-Clarification: Eine offene Rückfrage wird vor allem
+	// anderen beantwortet, damit „Excel“ die ursprüngliche Absicht
+	// („schließ das“) ausführt statt als frischer Befehl die App zu
+	// öffnen. Deterministisch, kein Modellaufruf. Abbruch und
+	// Nicht-Treffer führen nichts aus; eine neue vollständige
+	// Äußerung oder eine abgelaufene Frage fällt normal durch.
+	if e.convo != nil {
+		ans := e.convo.AnswerPending(utterance, e.cfg.ConversationScope)
+		switch ans.Kind {
+		case conversation.AnswerResolved:
+			dec := decision.ClarifiedDecision(ans)
+			fmt.Printf("[RÜCKFRAGE] %q + %q -> %q\n", ans.Pending.Utterance, utterance, ans.ResolvedUtterance)
+			return dec
+		case conversation.AnswerCancelled:
+			return router.Decision{Kind: router.ActionNone, Reason: "Rückfrage abgebrochen"}
+		case conversation.AnswerUnmatched:
+			return router.Decision{
+				Kind:   router.ActionClarify,
+				Text:   ans.Pending.Question,
+				Reason: "Antwort ohne Treffer, Rückfrage wiederholt",
+			}
+		}
+		// AnswerNone/AnswerReplaced/AnswerExpired: normal weiterrouten.
+	}
+
+	// 2b. Decision-Lane / Clarification-Gate: kurze Folge-Äußerungen gegen
+	// das Gesprächsgedächtnis auflösen, ohne Modellaufruf. Mehrdeutig heißt
+	// Rückfrage statt Raten/Abbrechen; „nochmal“ wiederholt die letzte
+	// Aktion direkt. Eindeutige Einzelziele und alles ohne Treffer laufen
+	// unverändert weiter in den Tier-0-Router (dort bleibt z. B. Strg+Y
+	// für „nochmal“ ohne Verlauf erhalten). Die 2-Minuten-Grenze hält
+	// alte Aktionen aus fremden Kontexten heraus.
+	if e.convo != nil && e.convo.Enabled() && decision.LooksLikeReference(utterance) {
+		res := e.convo.ResolveReference(utterance, e.cfg.ConversationScope, 2*time.Minute)
+		if j := decision.Judge(decision.Signals{Resolution: res}); j.Verdict == decision.Clarify {
+			// Absicht + Kandidaten merken, damit die Antwort
+			// („Excel“) mit dieser Äußerung verbunden wird.
+			e.convo.SetPending(conversation.PendingClarification{
+				Utterance:  utterance,
+				Question:   j.Question,
+				Candidates: res.Candidates,
+				Scope:      e.cfg.ConversationScope,
+			})
+			return router.Decision{
+				Kind:   router.ActionClarify,
+				Text:   j.Question,
+				Reason: "Rückfrage statt Raten (" + j.Reason + ")",
+			}
+		}
+		if dec, ok := decision.RepeatDecision(res); ok {
+			return dec
 		}
 	}
 
@@ -794,7 +868,7 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 			fmt.Println("[SICHERHEIT] Vordergrundfenster hat sich geändert — Bestätigung verworfen.")
 			return nil
 		}
-		pend.decision.Destructive = false
+		pend.decision.Confirmed = true
 		return e.executeDecision(ctx, ep, pend.utterance, pend.decision, tStart)
 	}
 	if dec.Kind == router.ActionCancel {
@@ -803,7 +877,9 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 		fmt.Println("[ABBRUCH] Aktion verworfen.")
 		return nil
 	}
-	if dec.Destructive && !e.dryRun.Load() {
+	// Decision-Lane: riskant und unbestätigt heißt erst bestätigen lassen
+	// (bestehendes 5-s-Gate, an das Vordergrund-HWND gebunden).
+	if j := decision.Judge(decision.FromDecision(dec)); j.Verdict == decision.Confirm && !e.dryRun.Load() {
 		fg, _ := win32.ForegroundSnapshot()
 		e.setPendingConfirm(dec, utterance, fg.HWND)
 		fmt.Printf("[BESTÄTIGUNG] Kritische Aktion (%s) — sag innerhalb von 5 s \"ja\" zum Ausführen.\n", dec.Reason)
@@ -813,6 +889,14 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 
 	switch dec.Kind {
 	case router.ActionNone:
+		return nil
+
+	case router.ActionClarify:
+		// Clarification-Gate: nichts ausführen, eine kurze Rückfrage.
+		// Kein TTS vorhanden; Ausgabe wie beim Confirm-Gate über
+		// Konsole/Overlay, Antwort kommt als nächste Äußerung.
+		fmt.Printf("[RÜCKFRAGE] %s\n", dec.Text)
+		e.overlay.SetStatus(win32.StateWorking, "RUECKFRAGE")
 		return nil
 
 	case router.ActionOpenApp:
@@ -1180,7 +1264,8 @@ func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr
 	if expectedHWND != 0 {
 		curFg, _ := win32.ForegroundSnapshot()
 		if curFg.HWND != expectedHWND {
-			return fmt.Errorf("aktives Fenster hat während der Zielsuche gewechselt — Klick verworfen")
+			j := decision.Judge(decision.Signals{WindowChanged: true})
+			return decision.StaleError{Judgment: j}
 		}
 	}
 	if button == "" {
@@ -1216,10 +1301,43 @@ func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr
 }
 
 type plannerScreenState struct {
-	hwnd      uintptr
-	procName  string
-	screenCtx string
-	idMap     map[int]win32.UIAElement
+	hwnd       uintptr
+	procName   string
+	screenCtx  string
+	idMap      map[int]win32.UIAElement
+	capturedAt time.Time // Snapshot-Zeitpunkt für das abort_stale-Gate
+}
+
+// Altersgrenzen für das abort_stale-Gate (Annahmen, nicht gemessen):
+// Der Planer hat ein 6-s-Timeout, 20 s ist eine reine Sanity-Grenze
+// gegen Hänger/Systemschlaf – der eigentliche Schutz im Planer ist
+// der Fensterwechsel-Check. Im Live-Modus ist observe_screen ->
+// click_id unbegrenzt alt möglich; 60 s lassen eine kurze Rückfrage
+// zu, danach muss das Modell neu beobachten (billig, kein Abbruch
+// für den Nutzer).
+const (
+	plannerSnapshotMaxAge = 20 * time.Second
+	liveSnapshotMaxAge    = 60 * time.Second
+	// Begrenzte Neu-Beobachtungen, wenn sich der Bildschirm während
+	// der Planung ändert; danach ehrlicher Abbruch statt Token-Loop.
+	maxStaleReobserves = 2
+)
+
+// staleGateSignals baut die Veraltet-Signale für einen Snapshot:
+// Alter (nur wenn Zeitstempel vorhanden) und Fensterwechsel (nur
+// wenn beide HWNDs bekannt sind – unbekannt heißt kein Einwand,
+// sonst False Blocks bei flakiger Abfrage).
+func staleGateSignals(screen plannerScreenState, maxAge time.Duration) decision.Signals {
+	sig := decision.Signals{SnapshotMaxAge: maxAge}
+	if !screen.capturedAt.IsZero() {
+		sig.SnapshotAge = time.Since(screen.capturedAt)
+	}
+	if screen.hwnd != 0 {
+		if curFg, _ := win32.ForegroundSnapshot(); curFg.HWND != 0 && curFg.HWND != screen.hwnd {
+			sig.WindowChanged = true
+		}
+	}
+	return sig
 }
 
 func uiaTypeLabel(ct int32) string {
@@ -1244,6 +1362,7 @@ func uiaTypeLabel(ct int32) string {
 }
 
 func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenState {
+	capturedAt := time.Now()
 	fg, _ := win32.ForegroundSnapshot()
 	activeTitle := strings.TrimSpace(fg.ProcessName + " — " + fg.Title)
 
@@ -1288,10 +1407,11 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 
 	if activeBlocked {
 		return plannerScreenState{
-			hwnd:      fg.HWND,
-			procName:  fg.ProcessName,
-			screenCtx: planner.FormatScreenContext("[geschütztes Fenster]", "", openWins, nil),
-			idMap:     map[int]win32.UIAElement{},
+			hwnd:       fg.HWND,
+			procName:   fg.ProcessName,
+			screenCtx:  planner.FormatScreenContext("[geschütztes Fenster]", "", openWins, nil),
+			idMap:      map[int]win32.UIAElement{},
+			capturedAt: capturedAt,
 		}
 	}
 
@@ -1351,10 +1471,11 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 	}
 
 	return plannerScreenState{
-		hwnd:      fg.HWND,
-		procName:  fg.ProcessName,
-		screenCtx: planner.FormatScreenContext(activeTitle, focusedDesc, openWins, elems),
-		idMap:     idMap,
+		hwnd:       fg.HWND,
+		procName:   fg.ProcessName,
+		screenCtx:  planner.FormatScreenContext(activeTitle, focusedDesc, openWins, elems),
+		idMap:      idMap,
+		capturedAt: capturedAt,
 	}
 }
 
@@ -1364,17 +1485,50 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 	defer e.hooks.SetPlanActive(false)
 
 	var executedSummary []string
-	for pass := 0; pass < 2; pass++ {
+	guard := &loopguard.Tracker{}
+	prevFingerprint := ""
+	var lastActionAt time.Time
+	goalCheckNote := ""
+	staleReobserves := 0
+	staleNote := ""
+	for pass := 0; pass < loopguard.DefaultMaxPasses; pass++ {
 		if e.isStale(ep) || ctx.Err() != nil {
 			fmt.Println("[PLAN] Durch Benutzer/Barge-In abgebrochen.")
 			return nil
 		}
-
+		// Post-action settle: the snapshot for this pass must provably be
+		// taken after the last action, never from before it.
+		if !lastActionAt.IsZero() {
+			if wait := time.Until(lastActionAt.Add(150 * time.Millisecond)); wait > 0 {
+				time.Sleep(wait)
+			}
+		}
 		screen := e.capturePlannerScreenContext(ctx)
+		fingerprint := loopguard.Fingerprint(screen.screenCtx)
+		if j := decision.Judge(decision.Signals{Loop: guard.BeginPass(fingerprint), HasLoop: true}); j.Verdict == decision.Abort {
+			return fmt.Errorf("Aufgabe nach %d Durchläufen ohne Zielerreichung gestoppt (%s)", loopguard.DefaultMaxPasses, j.Reason)
+		}
+		if pass > 0 {
+			if j := decision.Judge(decision.Signals{Loop: guard.RecordOutcome(fingerprint != prevFingerprint), HasLoop: true}); j.Verdict == decision.Abort {
+				return fmt.Errorf("Bildschirm unverändert trotz Aktion — Schleife als festgefahren gestoppt (%s)", j.Reason)
+			}
+		}
+		prevFingerprint = fingerprint
 		recent := e.recentTurnsPrompt()
+		if staleNote != "" {
+			if recent != "" {
+				recent += "\n" + staleNote
+			} else {
+				recent = staleNote
+			}
+			staleNote = ""
+		}
 		if pass > 0 && len(executedSummary) > 0 {
-			note := "Bereits ausgeführter Schritt: " + strings.Join(executedSummary, ", ") +
-				". Du siehst jetzt den aktualisierten Bildschirm — führe nur noch den fehlenden Rest aus (kein erneutes open_app/reobserve)."
+			note := "Bereits ausgeführte Schritte: " + strings.Join(executedSummary, ", ") +
+				". Du siehst jetzt den aktualisierten Bildschirm nach diesen Schritten. Prüfe, ob das Ziel des Sprachbefehls erreicht ist: Wenn ja, antworte mit []. Wenn nein, führe den nächsten einzelnen Schritt aus und ende mit reobserve, damit du das Ergebnis siehst. Ein einzelner Klick beendet eine mehrschrittige Aufgabe nicht."
+			if goalCheckNote != "" {
+				note += " " + goalCheckNote
+			}
 			if recent != "" {
 				recent += "\n" + note
 			} else {
@@ -1396,10 +1550,50 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 			return fmt.Errorf("Planung fehlgeschlagen (%s): %w", provider, err)
 		}
 		if len(steps) == 0 {
-			if pass == 0 {
+			if pass == 0 || len(executedSummary) == 0 {
 				fmt.Printf("[PLAN] Keine eindeutige Aktion für %q (%s)\n", utterance, provider)
+				return nil
 			}
+			// The model may not silently declare a multi-step task done
+			// after one click. First empty plan triggers an explicit goal
+			// check on a fresh snapshot; only the second is accepted.
+			if j := decision.JudgeEmptyPlan(guard.EmptyPlanAfterAction()); j.Verdict != decision.Done {
+				fmt.Println("[PLAN] Leerer Plan nach Aktion — ausdrückliche Zielprüfung statt stillem Ende")
+				goalCheckNote = "Du hast eben keinen Schritt vorgeschlagen, obwohl die Aufgabe möglicherweise nicht fertig ist. Sieh dir den Bildschirm genau an: Ist das Ziel wirklich erreicht, antworte []. Sonst mache den nächsten Schritt."
+				lastActionAt = time.Now()
+				continue
+			}
+			fmt.Println("[PLAN] Ziel nach Prüfung als erreicht akzeptiert (done)")
 			return nil
+		}
+		// abort_stale-Gate vor der Ausführung: Hat das Fenster während
+		// der Planung gewechselt (oder ist der Snapshot uralt), träfen
+		// fenstergebundene Schritte das falsche Fenster – auch type/
+		// hotkey/scroll, die applyClick nicht absichert. Deterministisch,
+		// ohne Modellaufruf; begrenzt neu beobachten statt abbrechen.
+		// Pläne, die das Fenster selbst wechseln (open_app/open_url
+		// zuerst), sind nicht an den Snapshot gebunden.
+		ops := make([]string, len(steps))
+		for i, st := range steps {
+			ops[i] = st.Op
+		}
+		if _, bound := decision.FirstWindowBoundOp(ops); bound {
+			if j := decision.Judge(staleGateSignals(screen, plannerSnapshotMaxAge)); j.Verdict == decision.AbortStale {
+				if staleReobserves < maxStaleReobserves {
+					staleReobserves++
+					fmt.Printf("[PLAN] abort_stale (%s): %s Ich beobachte neu (%d/%d).\n",
+						j.Reason, j.Message, staleReobserves, maxStaleReobserves)
+					staleNote = "Der Bildschirm hat sich während der Planung verändert (" + j.Reason +
+						"), der vorige Plan wurde nicht ausgeführt. Plane nur auf Grundlage des aktuellen Bildschirms neu."
+					lastActionAt = time.Now()
+					continue
+				}
+				return fmt.Errorf("%w Bitte sag den Befehl noch einmal.", decision.StaleError{Judgment: j})
+			}
+		}
+		if v := guard.RecordPlan(planSignature(steps)); v != loopguard.Continue {
+			j := decision.Judge(decision.Signals{Loop: v, HasLoop: true})
+			return fmt.Errorf("Schleife gestoppt (%s/%s): gleicher Plan auf gleichem Bildschirm", j.Verdict, j.Reason)
 		}
 		fmt.Printf("[PLAN] %d Schritt(e) via %s (UIA: %d Elemente)\n", len(steps), provider, len(screen.idMap))
 
@@ -1445,8 +1639,14 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 					fmt.Printf(" (#%d %q blockiert — destruktiv)\n", st.ID, el.Name)
 					return fmt.Errorf("Sicherheitsstopp: Element #%d (%q) wirkt destruktiv und wurde nicht explizit angefordert", st.ID, el.Name)
 				}
-				cx := int(el.Bounds.Left+el.Bounds.Right) / 2
-				cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
+				cx, cy, rerr := e.revalidateClickTarget(ctx, screen.hwnd, el)
+				if rerr != nil {
+					// Ziel weg/gewandert mitten im Plan: ehrlich abbrechen
+					// statt neu planen – frühere Schritte dieses Plans
+					// könnten sonst doppelt laufen (z. B. type).
+					fmt.Printf(" (#%d %q abort_stale)\n", st.ID, el.Name)
+					return rerr
+				}
 				fmt.Printf(" (#%d %q -> %d,%d)\n", st.ID, el.Name, cx, cy)
 				res := grounding.GroundResult{
 					ScreenX:    cx,
@@ -1526,14 +1726,13 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 
 			case "reobserve":
 				fmt.Println(" (aktualisiere Bildschirmkontext)")
-				if pass == 0 {
-					wantReobserve = true
-				}
+				wantReobserve = true
 			default:
 				fmt.Println()
 			}
 		}
 
+		lastActionAt = time.Now()
 		if !wantReobserve {
 			return nil
 		}
@@ -1556,6 +1755,81 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		}
 	}
 	return nil
+}
+
+// planSignature is a compact identity of a plan for loopguard stuck detection.
+func planSignature(steps []planner.Step) string {
+	parts := make([]string, 0, len(steps))
+	for _, st := range steps {
+		switch st.Op {
+		case "click_id":
+			parts = append(parts, fmt.Sprintf("click_id(%d,%s)", st.ID, st.Button))
+		case "click_target":
+			parts = append(parts, "click_target("+st.Target+")")
+		case "open_app":
+			parts = append(parts, "open_app("+st.App+")")
+		case "open_url":
+			parts = append(parts, "open_url("+st.URL+")")
+		case "type":
+			parts = append(parts, "type("+st.Text+")")
+		case "hotkey":
+			parts = append(parts, "hotkey("+strings.Join(st.Keys, "+")+")")
+		default:
+			parts = append(parts, st.Op)
+		}
+	}
+	return strings.Join(parts, ";")
+}
+
+// revalidateClickTarget re-resolves a UIA element from an earlier snapshot
+// against a fresh snapshot right before mouse-down (Linger's stale_context
+// check, before the click instead of after). If the element moved a little,
+// the new center is used; if it is gone or moved far, the Decision-Lane
+// judges abort_stale and the click is aborted instead of landing on
+// whatever now sits at the old coordinates. A failed/empty UIA query stays
+// fail-open (snapshot center): no evidence either way, and blocking every
+// click on a flaky query would be the worse false block. The age/window
+// gate before execution bounds that risk.
+func (e *Engine) revalidateClickTarget(ctx context.Context, hwnd uintptr, el win32.UIAElement) (int, int, error) {
+	cx := int(el.Bounds.Left+el.Bounds.Right) / 2
+	cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
+	if e.dryRun.Load() || hwnd == 0 {
+		return cx, cy, nil
+	}
+	snap, err := win32.DefaultUIA().SnapshotWindow(ctx, hwnd, 200*time.Millisecond)
+	if err != nil || len(snap.Elements) == 0 {
+		// No fresh evidence either way: fall back to the snapshot center
+		// rather than blocking every click on a flaky UIA query.
+		return cx, cy, nil
+	}
+	bestDist := -1
+	bestX, bestY := cx, cy
+	for _, cand := range snap.Elements {
+		if cand.ControlType != el.ControlType || cand.IsPassword {
+			continue
+		}
+		if strings.TrimSpace(cand.Name) != strings.TrimSpace(el.Name) ||
+			strings.TrimSpace(cand.AutomationID) != strings.TrimSpace(el.AutomationID) {
+			continue
+		}
+		ccx := int(cand.Bounds.Left+cand.Bounds.Right) / 2
+		ccy := int(cand.Bounds.Top+cand.Bounds.Bottom) / 2
+		d := (ccx-cx)*(ccx-cx) + (ccy-cy)*(ccy-cy)
+		if bestDist < 0 || d < bestDist {
+			bestDist, bestX, bestY = d, ccx, ccy
+		}
+	}
+	// Urteil über die Decision-Lane: Ziel weg oder zu weit gewandert
+	// heißt abort_stale mit deutscher Meldung, kleine Wanderung wird
+	// mit den frischen Koordinaten geklickt (kein False Block).
+	sig := decision.Signals{TargetName: el.Name, TargetGone: bestDist < 0}
+	if bestDist >= 0 {
+		sig.TargetMovedPx = int(math.Ceil(math.Sqrt(float64(bestDist))))
+	}
+	if j := decision.Judge(sig); j.Verdict == decision.AbortStale {
+		return 0, 0, decision.StaleError{Judgment: j}
+	}
+	return bestX, bestY, nil
 }
 
 // isUnexpectedDestructiveElement blocks planner click_id steps that land on destructive UI controls
@@ -1704,6 +1978,19 @@ func (e *Engine) recordActionContext(utterance string, dec router.Decision, hwnd
 	if dec.Kind == router.ActionTypeText {
 		return
 	}
+	// Persistent conversation memory: what was said and done, so later
+	// follow-ups resolve against history. Scope keeps work/private apart.
+	if e.convo != nil {
+		e.convo.Record(conversation.Turn{
+			Scope:     e.cfg.ConversationScope,
+			Utterance: utterance,
+			Action:    dec.Reason,
+			App:       dec.AppName,
+			Target:    dec.VisualTarget,
+			URL:       dec.URL,
+			Query:     dec.SearchQuery,
+		})
+	}
 	summary := fmt.Sprintf("Nutzer: %q -> %s", utterance, dec.Reason)
 	if dec.URL != "" {
 		summary += " (" + dec.URL + ")"
@@ -1739,6 +2026,13 @@ func (e *Engine) hasRecentContext(ttl time.Duration) bool {
 }
 
 func (e *Engine) recentTurnsPrompt() string {
+	// Conversation memory first: open goal + compacted history + recent
+	// turns, hard-capped by the configured character budget.
+	if e.convo != nil && e.convo.Enabled() {
+		if p := e.convo.Prompt(e.cfg.ConversationScope, e.cfg.ConversationBudgetChars); p != "" {
+			return "Gesprächsverlauf (lokales Gedächtnis, nur zur Einordnung der aktuellen Äußerung):\n" + p
+		}
+	}
 	e.ctxMu.Lock()
 	defer e.ctxMu.Unlock()
 	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > 60*time.Second || len(e.recentTurns) == 0 {

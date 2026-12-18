@@ -24,6 +24,7 @@ const (
 	ActionClickTarget ActionKind = "click_target"  // Ground visual target via Win32/Clef-2
 	ActionInAppSearch ActionKind = "in_app_search" // Search inside the active or named desktop app
 	ActionNeedsPlan   ActionKind = "needs_plan"    // Complex multi-step intent -> Planner
+	ActionClarify     ActionKind = "clarify"       // Ambiguous reference -> ask Question (Text), execute nothing
 )
 
 // Decision is the output of the deterministic German Tier-0 router.
@@ -40,6 +41,7 @@ type Decision struct {
 	VisualTarget    string
 	NeedsCursorHalo bool
 	Destructive     bool
+	Confirmed       bool // user already confirmed this destructive action
 	Reason          string
 }
 
@@ -73,11 +75,11 @@ var (
 	reSearchEnd        = regexp.MustCompile(`(?i)^(.+?)\s+(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)$`)
 	reSearch2          = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
 	reSpelledTail      = regexp.MustCompile(`(?i)^(.*?)(?:,|\s+)?\b([a-zäöü](?:[\s-]+[a-zäöü]){2,11})$`)
-	reOpen       = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|open|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
-	reOpenAfter  = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
-	reClick      = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
-	reDomain     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
-	reForcedEng  = regexp.MustCompile(`(?i)\b(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\b|^google\b`)
+	reOpen             = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|open|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
+	reOpenAfter        = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
+	reClick            = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
+	reDomain           = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
+	reForcedEng        = regexp.MustCompile(`(?i)\b(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\b|^google\b`)
 )
 
 // knownDirectUITargets are unambiguous German UI names allowed even without an explicit "klick auf ..." verb.
@@ -91,9 +93,11 @@ var knownDirectUITargets = map[string]bool{
 }
 
 var destructiveHints = []string{
-	"löschen", "loeschen", "entfernen", "formatieren", "deinstallieren",
-	"senden", "absenden", "abschicken", "überweisen", "kaufen", "bestellen", "kündigen",
-	"herunterfahren", "neu starten", "ausschalten",
+	"löschen", "lösche", "loeschen", "loesche", "entfernen", "entferne",
+	"formatieren", "formatiere", "deinstallieren",
+	"senden", "sende", "absenden", "abschicken", "schick",
+	"überweisen", "überweise", "kaufen", "kaufe", "bestellen", "bestelle",
+	"kündigen", "kündige", "herunterfahren", "neu starten", "ausschalten",
 }
 
 // RouteGerman evaluates a German spoken transcript in < 1 ms without network calls.
@@ -460,9 +464,19 @@ func looksMultiStep(norm string) bool {
 }
 
 func hasDestructiveHint(norm string) bool {
+	// Wortgenau statt Teilstring, damit „Sender“ nicht als „sende“ zählt.
+	fields := strings.Fields(norm)
 	for _, h := range destructiveHints {
-		if strings.Contains(norm, h) {
-			return true
+		if strings.Contains(h, " ") {
+			if strings.Contains(norm, h) {
+				return true
+			}
+			continue
+		}
+		for _, f := range fields {
+			if strings.Trim(f, ".!?,;:\"'„“") == h {
+				return true
+			}
 		}
 	}
 	return false
