@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/journal"
 	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/loopguard"
+	"github.com/klausarent/sturzflug/internal/modelcmp"
 	"github.com/klausarent/sturzflug/internal/planner"
 	"github.com/klausarent/sturzflug/internal/privacy"
 	"github.com/klausarent/sturzflug/internal/router"
@@ -56,6 +58,13 @@ type Engine struct {
 	convo     *conversation.Store
 	liveGuard *liveguard.Guard
 
+	// Model comparison mode (03-Vertrag.md): adapter client + binding
+	// guard. Non-nil only when cfg.CompareMode is on; every proposal is
+	// logged, never executed (cmpGate is locked).
+	cmpClient *modelcmp.Client
+	cmpGuard  *modelcmp.Guard
+	cmpGate   modelcmp.Gate
+
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
 	dryRun    atomic.Bool
@@ -89,7 +98,7 @@ func New(cfg config.Config) *Engine {
 		hooks:    win32.NewHookManager(cfg.TakeoverPxDelta),
 		overlay:  win32.NewOverlay(cfg.ShowOverlay),
 		stt: stt.New(stt.Options{
-			Provider:            cfg.STTProvider,
+			Provider:            sttProviderFor(cfg),
 			CloudflareAccountID: cfg.CloudflareAccountID,
 			CloudflareToken:     cfg.CloudflareToken,
 			BaseURL:             cfg.STTBaseURL,
@@ -107,13 +116,13 @@ func New(cfg config.Config) *Engine {
 		}),
 		planner: planner.New(planner.Options{
 			Mode:                cfg.PlannerMode,
-			OllamaURL:           cfg.OllamaURL,
-			OllamaModel:         cfg.OllamaModel,
+			OllamaURL:           plannerOllamaURL(cfg),
+			OllamaModel:         plannerOllamaModel(cfg),
 			CloudflareAccountID: cfg.CloudflareAccountID,
 			CloudflareToken:     cfg.CloudflareToken,
 			CFModel:             cfg.CFPlannerModel,
 		}),
-		selector:  planner.NewLocalSelector(cfg.OllamaURL, cfg.OllamaModel),
+		selector:  planner.NewLocalSelector(deciderOllama(cfg)),
 		journal:   journal.New(32),
 		liveGuard: liveguard.New(),
 	}
@@ -133,12 +142,58 @@ func New(cfg config.Config) *Engine {
 	}
 	e.convo = convo
 	e.dryRun.Store(cfg.DryRun)
+
+	// Comparison mode: build the contract adapter. Proposals are only
+	// logged; the gate is locked and dry-run is forced on top, so no
+	// Windows input can leave this process in comparison mode.
+	if cfg.CompareMode {
+		client, err := modelcmp.New(modelcmp.Options{
+			BaseURL:     cfg.CompareBaseURL,
+			Model:       cfg.CompareModel,
+			Token:       cfg.CompareToken,
+			Timeout:     cfg.CompareTimeout(),
+			AllowedApps: cfg.CompareApps(),
+		})
+		if err != nil {
+			fmt.Printf("[VERGLEICH] Adapter nicht verfügbar: %v — Vergleichsmodus ohne Modell, Eingaben bleiben gesperrt.\n", err)
+		} else {
+			e.cmpClient = client
+		}
+		e.cmpGuard = modelcmp.NewGuard()
+		e.cmpGate = modelcmp.Gate{CompareMode: true}
+		e.dryRun.Store(true)
+	}
 	return e
 }
 
+// sttProviderFor applies the comparison setup's own STT provider when
+// comparison mode is on; otherwise the normal provider is used.
+func sttProviderFor(cfg config.Config) string {
+	if cfg.CompareMode && strings.TrimSpace(cfg.CompareSTTProvider) != "" {
+		return cfg.CompareSTTProvider
+	}
+	return cfg.STTProvider
+}
+
+func deciderOllama(cfg config.Config) (string, string) { return cfg.DeciderOllama() }
+
+func plannerOllamaURL(cfg config.Config) string   { u, _ := cfg.PlannerOllama(); return u }
+func plannerOllamaModel(cfg config.Config) string { _, m := cfg.PlannerOllama(); return m }
+
 // Run starts audio, hooks, Gemini Live (or Cloudflare fallback), background frame cache, and Luno avatar overlay until ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
-	if e.cfg.UseGeminiLive() {
+	if e.cfg.CompareMode {
+		// Comparison mode never starts Gemini Live and never executes:
+		// utterances are answered by the contract adapter and logged.
+		fmt.Println()
+		fmt.Println("############################################################")
+		fmt.Println("##  VERGLEICHSMODUS AKTIV — KEINE WINDOWS-EINGABEN        ##")
+		fmt.Println("##  Modellvorschläge werden nur protokolliert.            ##")
+		fmt.Printf("##  Adapter: %-46s ##\n", e.cfg.CompareBaseURL)
+		fmt.Printf("##  Modell:  %-46s ##\n", e.cfg.CompareModel)
+		fmt.Println("############################################################")
+		e.overlay.SetStatus(win32.StateDryRun, "VERGLEICH – KEINE EINGABEN")
+	} else if e.cfg.UseGeminiLive() {
 		return e.runGeminiLive(ctx)
 	}
 	win32.EnablePerMonitorDPIV2()
@@ -289,6 +344,11 @@ func (e *Engine) beginTurn(parent context.Context) (uint64, context.Context) {
 }
 
 func (e *Engine) cancelActiveTurn() {
+	// Local stop also invalidates any in-flight comparison request:
+	// its response becomes stale and inert.
+	if e.cmpGuard != nil {
+		e.cmpGuard.Invalidate()
+	}
 	e.turnMu.Lock()
 	defer e.turnMu.Unlock()
 	e.epoch.Add(1)
@@ -319,7 +379,9 @@ func (e *Engine) refreshIdleHUD() {
 		e.overlay.SetStatus(win32.StateListening, "LUNO")
 		return
 	}
-	if e.dryRun.Load() {
+	if e.cfg.CompareMode {
+		e.overlay.SetStatus(win32.StateDryRun, "VERGLEICH – KEINE EINGABEN")
+	} else if e.dryRun.Load() {
 		e.overlay.SetStatus(win32.StateDryRun, "DRY-RUN")
 	} else {
 		e.overlay.SetStatus(win32.StateIdle, "LUNO")
@@ -460,6 +522,15 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 		return
 	}
 
+	// Comparison mode: the contract adapter answers, the proposal is
+	// logged, and nothing is executed — no click, type, hotkey, URL,
+	// app start or delete can leave this path.
+	if e.cfg.CompareMode {
+		e.compareHandle(ctx, turnID, sentence)
+		e.refreshIdleHUD()
+		return
+	}
+
 	// Preserve literal dictation verbatim (including "und dann" and negative phrases).
 	if reLiteralDictate.MatchString(sentence) {
 		dec := e.routeWithContext(sentence)
@@ -533,6 +604,55 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 		}
 	}
 	e.refreshIdleHUD()
+}
+
+// compareHandle answers one utterance in comparison mode: it sends the
+// sanitized element list (IDs, roles, names — no screen text, no history)
+// to the contract adapter, binds the request to turn/window/generation,
+// and only logs the validated proposal. The locked gate is asserted on
+// every proposal; execution is impossible in this path.
+func (e *Engine) compareHandle(ctx context.Context, turnID uint64, sentence string) {
+	if e.cmpClient == nil {
+		fmt.Printf("[VERGLEICH] %q -> kein Adapter konfiguriert, keine Aktion.\n", sentence)
+		return
+	}
+	state := e.capturePlannerScreenContext(ctx)
+	elems := make([]modelcmp.Element, 0, len(state.idMap))
+	ids := make([]int, 0, len(state.idMap))
+	for id := range state.idMap {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	for _, id := range ids {
+		el := state.idMap[id]
+		if el.IsPassword {
+			continue // password fields never leave the machine, even as metadata
+		}
+		elems = append(elems, modelcmp.Element{
+			ID:   fmt.Sprintf("%d", id),
+			Role: uiaTypeLabel(el.ControlType),
+			Name: strings.TrimSpace(el.Name),
+		})
+	}
+	binding := e.cmpGuard.Bind(turnID, state.procName)
+	start := time.Now()
+	prop, err := e.cmpClient.Decide(ctx, e.cmpGuard, binding, modelcmp.Input{
+		Utterance: sentence,
+		App:       state.procName,
+		Elements:  elems,
+	})
+	dur := time.Since(start)
+	if err != nil {
+		fmt.Printf("[VERGLEICH] %q -> Fehler nach %d ms: %v (keine Aktion)\n", sentence, dur.Milliseconds(), err)
+		return
+	}
+	if gerr := e.cmpGate.Execute(prop); gerr == nil {
+		// Must never happen in comparison mode; treat as a hard fault.
+		fmt.Printf("[VERGLEICH] INTERNE WARNUNG: Gate offen für %q — Vorschlag verworfen.\n", prop.Action)
+		return
+	}
+	fmt.Printf("[VERGLEICH] %q -> Vorschlag action=%q target=%q text=%q in %d ms (nur protokolliert, NICHT ausgeführt)\n",
+		sentence, prop.Action, prop.Target, prop.Text, dur.Milliseconds())
 }
 
 // isSafePostClickFocus enforces fail-closed UIA focus verification between a click and follow-up clauses.
