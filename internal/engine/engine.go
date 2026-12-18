@@ -131,6 +131,7 @@ func (e *Engine) Run(ctx context.Context) error {
 				e.hooks.SetPlanActive(false)
 				sid := e.audio.BeginPTT()
 				e.pttSessID.Store(sid)
+				fmt.Println("[HÖRE ZU...] (F9 halten, zum Ausführen loslassen)")
 				e.overlay.SetStatus(win32.StateListening, "HOERE ZU ...")
 
 			case win32.EventPTTUp:
@@ -182,11 +183,15 @@ func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint6
 	t0 := time.Now()
 	e.overlay.SetStatus(win32.StateWorking, "ERKENNE ...")
 
-	wav, durSec, err := e.audio.EndPTT(sessionID, e.cfg.PTTPostRollMs)
+	wav, durSec, rawPeak, err := e.audio.EndPTT(sessionID, e.cfg.PTTPostRollMs)
 	if err != nil {
-		fmt.Printf("[AUDIO] %v\n", err)
+		fmt.Printf("[AUDIO] %v (%.2fs, Peak %.4f)\n", err, durSec, rawPeak)
 		e.refreshIdleHUD()
 		return
+	}
+	if e.cfg.SaveLastClick {
+		_ = os.MkdirAll("artifacts", 0o755)
+		_ = os.WriteFile(filepath.Join("artifacts", "last_audio.wav"), wav, 0o644)
 	}
 	if e.isStale(ep) {
 		return
@@ -204,11 +209,11 @@ func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint6
 	}
 	text := strings.TrimSpace(sttRes.Text)
 	if text == "" {
-		fmt.Printf("[STT] (leer, %.2fs Audio, %.0f ms)\n", durSec, sttRes.LatencyMs)
+		fmt.Printf("[STT] (leer, %.2fs Audio, Peak %.3f, %.0f ms)\n", durSec, rawPeak, sttRes.LatencyMs)
 		e.refreshIdleHUD()
 		return
 	}
-	fmt.Printf("[GEHÖRT] %q (%.0f ms via %s)\n", text, sttRes.LatencyMs, sttRes.Provider)
+	fmt.Printf("[GEHÖRT] %q (%.0f ms via %s | %.2fs Audio, Peak %.3f)\n", text, sttRes.LatencyMs, sttRes.Provider, durSec, rawPeak)
 
 	dec := router.RouteGerman(text, win32.MatchKnownApp)
 	if err := e.executeDecision(ctx, ep, dec, t0); err != nil {
@@ -256,6 +261,9 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, dec router.Deci
 
 	switch dec.Kind {
 	case router.ActionNone:
+		if dec.Reason != "" && dec.Reason != "leer" {
+			fmt.Printf("[IGNORIEREN] %s\n", dec.Reason)
+		}
 		return nil
 
 	case router.ActionOpenApp:

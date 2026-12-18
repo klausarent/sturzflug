@@ -63,7 +63,7 @@ func Default() Config {
 		PrivacyGuard:    true,
 		SaveLastClick:   true,
 		AudioDeviceID:   -1,
-		PTTPostRollMs:   180,
+		PTTPostRollMs:   250,
 		TakeoverPxDelta: 22,
 	}
 }

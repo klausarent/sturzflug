@@ -61,13 +61,24 @@ var knownSites = map[string]string{
 }
 
 var (
-	reDictate = regexp.MustCompile(`(?i)^(?:schreib(?:e)?|tipp(?:e)?|diktier(?:e)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
-	reSearch  = regexp.MustCompile(`(?i)^(?:such(?:e)?|google|googeln|recherchier(?:e)?)\s+(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:nach\s+)?(.+)$`)
-	reSearch2 = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:nach\s+)?(.+?)\s+suchen$`)
-	reOpen    = regexp.MustCompile(`(?i)^(?:öffne|oeffne|starte|wechsel(?:e)?\s+zu|geh(?:e)?\s+(?:zu|auf)|zeig(?:e)?\s+(?:mir\s+)?|mach(?:e)?)\s+(.+?)(?:\s+auf)?$`)
-	reClick   = regexp.MustCompile(`(?i)^(doppelklick(?:e)?|rechtsklick(?:e)?|klick(?:e)?|drück(?:e)?|tipp(?:e)?)\s+(?:bitte\s+)?(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
-	reDomain  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
+	reDictate   = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
+	reSearch    = regexp.MustCompile(`(?i)^(?:such(?:e|en)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:nach\s+)?(.+)$`)
+	reSearch2   = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:nach\s+)?(.+?)\s+suchen$`)
+	reOpen      = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|wechsel(?:e|n)?(?:\s+zu)?|geh(?:e|en)?\s+(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?)\s+(.+?)(?:\s+auf)?$`)
+	reOpenAfter = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
+	reClick     = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:bitte\s+)?(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
+	reDomain    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
 )
+
+// knownDirectUITargets are unambiguous German UI names allowed even without an explicit "klick auf ..." verb.
+var knownDirectUITargets = map[string]bool{
+	"chatbox": true, "chat": true, "textfeld": true, "eingabefeld": true,
+	"suchfeld": true, "suche": true, "suchleiste": true,
+	"absenden": true, "senden": true, "einstellungen": true,
+	"neuer chat": true, "neue unterhaltung": true,
+	"erstes ergebnis": true, "erstes suchergebnis": true,
+	"anmelden": true, "speichern": true, "minimieren": true, "maximieren": true,
+}
 
 var destructiveHints = []string{
 	"löschen", "loeschen", "entfernen", "formatieren", "deinstallieren",
@@ -155,21 +166,41 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		}
 	}
 
-	// 7. Open known Windows app or website / spoken German domain ("heise punkt de")
-	if m := reOpen.FindStringSubmatch(norm); len(m) == 2 {
-		target := cleanArticle(strings.TrimSpace(m[1]))
+	// 7. Open known Windows app or website / spoken German domain ("öffne Chrome", "öffnen Chrome", "Chrome öffnen", "geh auf heise punkt de")
+	tryOpenTarget := func(rawTarget string) (Decision, bool) {
+		target := cleanArticle(strings.TrimSpace(rawTarget))
+		if target == "" {
+			return Decision{}, false
+		}
 		if matchKnownApp != nil {
 			if canonical, ok := matchKnownApp(target); ok {
-				return Decision{Kind: ActionOpenApp, AppName: canonical, Reason: "Tier-0 App-Start/Fokus"}
+				return Decision{Kind: ActionOpenApp, AppName: canonical, Reason: "Tier-0 App-Start/Fokus"}, true
 			}
 		}
 		if u, ok := ResolveSpokenURL(target); ok {
-			return Decision{Kind: ActionOpenURL, URL: u, Reason: "Tier-0 Webseite"}
+			return Decision{Kind: ActionOpenURL, URL: u, Reason: "Tier-0 Webseite"}, true
+		}
+		return Decision{}, false
+	}
+
+	if m := reOpen.FindStringSubmatch(norm); len(m) == 2 {
+		if d, ok := tryOpenTarget(m[1]); ok {
+			return d
+		}
+	}
+	if m := reOpenAfter.FindStringSubmatch(norm); len(m) == 2 {
+		if d, ok := tryOpenTarget(m[1]); ok {
+			return d
+		}
+	}
+	// Bare known app name (e.g. just "Chrome", "Outlook", "Antigravity")
+	if matchKnownApp != nil {
+		if canonical, ok := matchKnownApp(cleanArticle(norm)); ok {
+			return Decision{Kind: ActionOpenApp, AppName: canonical, Reason: "Tier-0 App-Fokus"}
 		}
 	}
 
-	// Direct bare app or known site name? Only if explicitly matched with "öffne" above,
-	// except exact spoken URLs like "heise punkt de".
+	// Exact spoken URLs like "heise punkt de".
 	if strings.Contains(norm, " punkt ") {
 		if u, ok := ResolveSpokenURL(norm); ok {
 			return Decision{Kind: ActionOpenURL, URL: u, Reason: "Tier-0 Gesprochene Domain"}
@@ -199,17 +230,26 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		}
 	}
 
-	// 9. Fallback: treat short concise UI target phrases (e.g. "Chatbox", "Einstellungen", "Neuer Tab")
-	// directly as visual click targets; longer sentences go to the Planner.
-	words := strings.Fields(norm)
-	if len(words) <= 4 {
+	// 9. Allow unambiguous known German UI targets ("Chatbox", "Einstellungen", "Suchfeld")
+	// or explicit deictic commands ("diesen Button dort drüben") directly;
+	// NEVER blindly click garbled/unknown 1-4 word STT artifacts (e.g. "Esmecron").
+	cleanedNorm := cleanArticle(norm)
+	if knownDirectUITargets[cleanedNorm] || ContainsDeicticDE(raw) {
 		return Decision{
 			Kind:            ActionClickTarget,
 			ClickButton:     "left",
-			VisualTarget:    cleanArticle(norm),
+			VisualTarget:    cleanArticle(trimmedRaw),
 			NeedsCursorHalo: ContainsDeicticDE(raw),
 			Destructive:     hasDestructiveHint(norm),
-			Reason:          "Kurzes Klickziel -> Hybrid-Grounding",
+			Reason:          "Bekanntes Klickziel -> Hybrid-Grounding",
+		}
+	}
+
+	words := strings.Fields(norm)
+	if len(words) <= 3 {
+		return Decision{
+			Kind:   ActionNone,
+			Reason: fmt.Sprintf("nicht als Befehl erkannt: %q (sag z. B. \"öffne Chrome\" oder \"klick auf ...\")", raw),
 		}
 	}
 

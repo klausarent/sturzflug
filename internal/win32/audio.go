@@ -26,7 +26,7 @@ const (
 	targetSampleRate  = 16000
 	chunkMs           = 40
 	numWaveBuffers    = 8
-	preRollSamples    = targetSampleRate / 4 // 250 ms
+	preRollSamples    = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Öff...") is never clipped
 	maxCaptureSamples = targetSampleRate * 25
 )
 
@@ -161,12 +161,14 @@ func (a *AudioRecorder) Start() error {
 		rate     int
 		channels int
 	}
+	// Prefer native 48 kHz stereo (Intel Smart Sound / modern Windows 11 mic arrays)
+	// over legacy Wave-Mapper 16 kHz mono resampling, which muffles/distorts speech.
 	candidates := []fmtCandidate{
-		{16000, 1},
 		{48000, 2},
 		{48000, 1},
 		{44100, 2},
 		{44100, 1},
+		{16000, 1},
 	}
 
 	var hWave uintptr
@@ -287,14 +289,15 @@ func (a *AudioRecorder) BeginPTT() uint64 {
 }
 
 // EndPTT waits postRollMs to avoid clipping the final syllable, then finalizes ONLY if sessionID is still active.
-func (a *AudioRecorder) EndPTT(sessionID uint64, postRollMs int) ([]byte, float64, error) {
+// Returns (wavBytes, durationSec, rawPeak, err).
+func (a *AudioRecorder) EndPTT(sessionID uint64, postRollMs int) ([]byte, float64, float64, error) {
 	if postRollMs > 0 {
 		time.Sleep(time.Duration(postRollMs) * time.Millisecond)
 	}
 	a.mu.Lock()
 	if a.sessionID != sessionID {
 		a.mu.Unlock()
-		return nil, 0, errors.New("aufnahme durch neue Eingabe ersetzt")
+		return nil, 0, 0, errors.New("aufnahme durch neue Eingabe ersetzt")
 	}
 	a.recording = false
 	samples := make([]int16, len(a.captured))
@@ -303,14 +306,14 @@ func (a *AudioRecorder) EndPTT(sessionID uint64, postRollMs int) ([]byte, float6
 	a.mu.Unlock()
 
 	if len(samples) < targetSampleRate/5 { // < 200 ms
-		return nil, 0, errors.New("aufnahme zu kurz (< 200 ms)")
+		return nil, 0, 0, errors.New("aufnahme zu kurz (< 200 ms)")
 	}
 	peak := NormalizePCM16(samples)
 	durSec := float64(len(samples)) / float64(targetSampleRate)
 	if peak < 0.004 {
-		return nil, durSec, errors.New("kein sprachsignal erkannt (stille)")
+		return nil, durSec, peak, errors.New("kein sprachsignal erkannt (stille)")
 	}
-	return EncodeWAV16kMono(samples), durSec, nil
+	return EncodeWAV16kMono(samples), durSec, peak, nil
 }
 
 // LastRMS returns the latest normalized input RMS level [0..1] for diagnostics.
@@ -408,23 +411,41 @@ func convertTo16kMono(raw []byte, srcRate, srcChannels int) []int16 {
 	if srcRate == targetSampleRate {
 		return mono
 	}
-	// Linear interpolation resample to 16 kHz.
+	// Exact integer 3:1 anti-aliased boxcar decimation for 48 kHz -> 16 kHz (no high-frequency aliasing).
+	if srcRate == targetSampleRate*3 {
+		outLen := nFrames / 3
+		if outLen <= 0 {
+			return nil
+		}
+		out := make([]int16, outLen)
+		for i := 0; i < outLen; i++ {
+			b := i * 3
+			sum := int32(mono[b]) + int32(mono[b+1]) + int32(mono[b+2])
+			out[i] = int16(sum / 3)
+		}
+		return out
+	}
+	// Box-averaged resample for other rates (e.g. 44.1 kHz -> 16 kHz).
 	outLen := int(int64(nFrames) * targetSampleRate / int64(srcRate))
 	if outLen <= 0 {
 		return nil
 	}
 	out := make([]int16, outLen)
-	ratio := float64(nFrames-1) / float64(max(outLen-1, 1))
+	step := float64(nFrames) / float64(outLen)
 	for i := 0; i < outLen; i++ {
-		pos := float64(i) * ratio
-		idx := int(pos)
-		frac := pos - float64(idx)
-		if idx+1 < nFrames {
-			v := float64(mono[idx])*(1.0-frac) + float64(mono[idx+1])*frac
-			out[i] = int16(math.Round(v))
-		} else {
-			out[i] = mono[nFrames-1]
+		s0 := int(float64(i) * step)
+		s1 := int(float64(i+1) * step)
+		if s1 <= s0 {
+			s1 = s0 + 1
 		}
+		if s1 > nFrames {
+			s1 = nFrames
+		}
+		var sum int32
+		for k := s0; k < s1; k++ {
+			sum += int32(mono[k])
+		}
+		out[i] = int16(sum / int32(s1-s0))
 	}
 	return out
 }
