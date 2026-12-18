@@ -30,6 +30,8 @@ type Decision struct {
 	Kind            ActionKind
 	AppName         string
 	URL             string
+	SearchEngine    string
+	SearchQuery     string
 	Text            string
 	Keys            []string
 	ScrollNotches   int
@@ -62,11 +64,11 @@ var knownSites = map[string]string{
 
 var (
 	reDictate   = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
-	reSearch    = regexp.MustCompile(`(?i)^(?:such(?:e|en)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:nach\s+)?(.+)$`)
-	reSearch2   = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:nach\s+)?(.+?)\s+suchen$`)
-	reOpen      = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|navigier(?:e|en)?\s+(?:zu|auf)|wechsel(?:e|n)?(?:\s+zu)?|geh(?:e|en)?\s+(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(.+?)(?:\s+auf)?$`)
+	reSearch    = regexp.MustCompile(`(?i)^(?:such(?:e|en)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell|einfach)\s+)*(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
+	reSearch2   = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
+	reOpen      = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
 	reOpenAfter = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
-	reClick     = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:bitte\s+)?(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
+	reClick     = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
 	reDomain    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
 )
 
@@ -142,15 +144,17 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		}
 	}
 
-	// 6. Direct web search ("such auf YouTube nach ...", "google nach ...")
+	// 6. Direct web search ("such mal nach Jeff Drive", "such auf YouTube nach ...", "google nach ...")
 	if m := reSearch.FindStringSubmatch(norm); len(m) == 3 {
 		engine := strings.ToLower(strings.TrimSpace(m[1]))
 		query := strings.TrimSpace(m[2])
 		if query != "" {
 			return Decision{
-				Kind:   ActionOpenURL,
-				URL:    buildSearchURL(engine, query),
-				Reason: fmt.Sprintf("Tier-0 Suche (%s)", defaultEngineName(engine)),
+				Kind:         ActionOpenURL,
+				URL:          buildSearchURL(engine, query),
+				SearchEngine: engine,
+				SearchQuery:  query,
+				Reason:       fmt.Sprintf("Tier-0 Suche (%s)", defaultEngineName(engine)),
 			}
 		}
 	}
@@ -159,9 +163,11 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		query := strings.TrimSpace(m[2])
 		if query != "" {
 			return Decision{
-				Kind:   ActionOpenURL,
-				URL:    buildSearchURL(engine, query),
-				Reason: fmt.Sprintf("Tier-0 Suche (%s)", defaultEngineName(engine)),
+				Kind:         ActionOpenURL,
+				URL:          buildSearchURL(engine, query),
+				SearchEngine: engine,
+				SearchQuery:  query,
+				Reason:       fmt.Sprintf("Tier-0 Suche (%s)", defaultEngineName(engine)),
 			}
 		}
 	}
@@ -187,9 +193,9 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		if d, ok := tryOpenTarget(m[1]); ok {
 			return d
 		}
-		// Navigation phrasing ("navigiere zu X", "geh zu X", "geh auf X") with unknown target -> Planner (1-step URL)
-		if strings.HasPrefix(norm, "navigier") || strings.HasPrefix(norm, "geh zu ") || strings.HasPrefix(norm, "geh auf ") ||
-			strings.HasPrefix(norm, "gehe zu ") || strings.HasPrefix(norm, "gehe auf ") {
+		// Navigation phrasing ("navigiere zu X", "geh zu X", "geht zu X", "geh jetzt zu X") with unknown target -> Planner
+		if strings.HasPrefix(norm, "navigier") || strings.HasPrefix(norm, "geh ") ||
+			strings.HasPrefix(norm, "gehe ") || strings.HasPrefix(norm, "geht ") {
 			return Decision{
 				Kind:   ActionNeedsPlan,
 				Text:   raw,

@@ -86,6 +86,7 @@ Verwendung:
 Optionen für run:
   --wake-word <wort> Startwort (Standard: luno)
   --ptt              Nur Push-to-Talk (F9) statt dauerhaftem Startwort
+  --say "<text>"     Reproduzierbarer Streaming-Test (Wort für Wort, "..." = Pause)
   --stt <provider>   STT-Provider (cf-nova3, cf-whisper, openai-compat)
   --dry-run          Simulationsmodus (zeigt Ziele & Klicks, klickt aber nicht)
   --no-overlay       Ohne Luno-Avatar-Overlay starten
@@ -101,6 +102,7 @@ func runAssistant(args []string) error {
 	noPrivacy := fs.Bool("no-privacy-guard", false, "Passwortmanager-Schutz deaktivieren")
 	pttOnly := fs.Bool("ptt", false, "Nur F9 Push-to-Talk statt Startwort Luno")
 	wakeWord := fs.String("wake-word", "", "Eigenes Startwort (Standard: luno)")
+	sayScript := fs.String("say", "", "Simuliert Live-Sprache Wort für Wort (\"...\" = Satzpause)")
 	sttFlag := fs.String("stt", "", "STT-Provider überschreiben (cf-nova3, cf-whisper, openai-compat)")
 	cfgPath := fs.String("config", "", "Pfad zur config.json")
 	_ = fs.Parse(args)
@@ -128,16 +130,20 @@ func runAssistant(args []string) error {
 		cfg.STTProvider = strings.TrimSpace(*sttFlag)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	eng := engine.New(cfg)
+	if strings.TrimSpace(*sayScript) != "" {
+		return eng.SimulateSay(ctx, strings.TrimSpace(*sayScript))
+	}
+
 	if !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {
 		fmt.Println("Hinweis: Noch kein Cloudflare Workers AI Token konfiguriert.")
 		fmt.Println("Führe einmal 'sturzflug setup' aus oder setze STURZFLUG_CF_ACCOUNT_ID + STURZFLUG_CF_TOKEN.")
 		return fmt.Errorf("Cloudflare-Zugangsdaten fehlen")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	eng := engine.New(cfg)
 	return eng.Run(ctx)
 }
 

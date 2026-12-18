@@ -95,12 +95,17 @@ User: "such nach Heise News und klick auf das erste Ergebnis"
 [{"op":"open_url","url":"https://www.google.de/search?q=Heise+News"},{"op":"sleep","ms":1200},{"op":"click_target","target":"first blue organic search result link"}]`
 
 // Plan produces validated steps using Cloudflare fast LLM (or local Ollama).
-func (p *Planner) Plan(ctx context.Context, utterance, activeWindow string) ([]Step, string, error) {
+// recentContext may carry the last 1-3 conversation turns so follow-ups and corrections work cleanly.
+func (p *Planner) Plan(ctx context.Context, utterance, activeWindow, recentContext string) ([]Step, string, error) {
 	mode := strings.ToLower(strings.TrimSpace(p.opts.Mode))
 	if mode == "off" {
 		return nil, "off", errors.New("Planer deaktiviert")
 	}
-	userMsg := fmt.Sprintf("Aktives Fenster: %q\nSprachbefehl: %s", activeWindow, utterance)
+	userMsg := fmt.Sprintf("Aktives Fenster: %q\n", activeWindow)
+	if strings.TrimSpace(recentContext) != "" {
+		userMsg += fmt.Sprintf("Letzter Verlauf:\n%s\n", strings.TrimSpace(recentContext))
+	}
+	userMsg += fmt.Sprintf("Aktueller Sprachbefehl: %s", utterance)
 
 	switch mode {
 	case "ollama":

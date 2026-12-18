@@ -45,10 +45,15 @@ type Engine struct {
 	pttSessID atomic.Uint64
 	dryRun    atomic.Bool
 
-	wakeMu          sync.Mutex
-	wakeActiveUntil time.Time
-	streamTurnFired bool
-	streamLastSig   string
+	wakeMu             sync.Mutex
+	wakeActiveUntil    time.Time
+	streamFiredClauses int
+	streamLastSig      string
+
+	ctxMu       sync.Mutex
+	lastCtx     router.LastActionContext
+	lastCtxAt   time.Time
+	recentTurns []string
 
 	confirmMu sync.Mutex
 	pending   *pendingConfirm
@@ -247,11 +252,11 @@ func (e *Engine) isWakeWindowOpen() bool {
 func (e *Engine) handleStreamEvent(ctx context.Context, ev stt.StreamEvent) {
 	text := strings.TrimSpace(ev.Transcript)
 
-	// Reset per-turn deduplication once the speaker finishes a phrase (250 ms endpointing).
+	// Reset per-turn clause counter once the speaker finishes a phrase (250 ms endpointing).
 	defer func() {
 		if ev.SpeechFinal {
 			e.wakeMu.Lock()
-			e.streamTurnFired = false
+			e.streamFiredClauses = 0
 			e.streamLastSig = ""
 			e.wakeMu.Unlock()
 		}
@@ -274,10 +279,11 @@ func (e *Engine) handleStreamEvent(ctx context.Context, ev stt.StreamEvent) {
 		return
 	}
 
+	// Allow natural immediate corrections ("Nee JEV drive", "Lieber auf YouTube") within 25s
+	// of the previous action without forcing the user to repeat "Luno".
 	wake := router.ExtractWakeCommand(text, e.cfg.WakeWord)
 	cmdText := ""
 	if wake.Triggered {
-		// Light up Luno cyan-teal IMMEDIATELY mid-sentence as soon as "Luno" is heard!
 		e.overlay.SetStatus(win32.StateListening, "LUNO")
 		if wake.Command == "" {
 			if ev.IsFinal || ev.SpeechFinal {
@@ -289,74 +295,200 @@ func (e *Engine) handleStreamEvent(ctx context.Context, ev stt.StreamEvent) {
 		cmdText = wake.Command
 	} else if e.isWakeWindowOpen() {
 		cmdText = text
+	} else if e.hasRecentContext(25*time.Second) && router.ParseCorrectionDE(text).IsCorrection {
+		// Wait for IsFinal/SpeechFinal on un-prefixed corrections so "Nee JEV drive" isn't cut at "Nee JEV".
+		if !ev.IsFinal && !ev.SpeechFinal {
+			e.overlay.SetStatus(win32.StateListening, "KORREKTUR")
+			return
+		}
+		cmdText = text
 	} else {
 		return
 	}
 
+	// Split German compound speech into sequential clauses ("öffne Chrome und dann geh zu Amazon").
+	clauses := router.SplitClausesDE(cmdText)
+	if len(clauses) == 0 {
+		return
+	}
+
 	e.wakeMu.Lock()
-	alreadyFired := e.streamTurnFired
+	startIdx := e.streamFiredClauses
 	e.wakeMu.Unlock()
-	if alreadyFired {
+	if startIdx >= len(clauses) {
 		return
 	}
 
-	dec := router.RouteGerman(cmdText, win32.MatchKnownApp)
-	if dec.Kind == router.ActionNone {
-		if ev.IsFinal || ev.SpeechFinal {
-			fmt.Printf("[LUNO] %q -> %s\n", cmdText, dec.Reason)
-			e.refreshIdleHUD()
+	// Process clauses from startIdx forward.
+	// Any clause before the last one is ALREADY complete mid-sentence -> fire immediately!
+	// The last clause fires mid-sentence if it's an unambiguous Tier-0 / click reflex, or on IsFinal/SpeechFinal.
+	for idx := startIdx; idx < len(clauses); idx++ {
+		clause := clauses[idx]
+		isLastClause := idx == len(clauses)-1
+		clauseComplete := !isLastClause || ev.IsFinal || ev.SpeechFinal
+
+		dec := e.routeWithContext(clause)
+		if dec.Kind == router.ActionNone {
+			if clauseComplete && isLastClause {
+				fmt.Printf("[LUNO] %q -> %s\n", clause, dec.Reason)
+				e.refreshIdleHUD()
+			}
+			break
 		}
-		return
-	}
 
-	// Skydive-style speculative mid-sentence firing:
-	// - Instant Tier-0 commands (open_app, open_url, scroll, hotkey, undo, click_at, cancel, confirm)
-	//   AND unambiguous click targets fire IMMEDIATELY while is_final=false!
-	// - Dictation ("schreib ...") and multi-step planner wait for is_final (250 ms endpoint) so words aren't cut off.
-	canFireMidSpeech := false
-	switch dec.Kind {
-	case router.ActionOpenApp, router.ActionOpenURL, router.ActionScroll, router.ActionHotkey,
-		router.ActionUndo, router.ActionClickAt, router.ActionCancel, router.ActionConfirm:
-		canFireMidSpeech = true
-	case router.ActionClickTarget:
-		// Fire mid-speech as soon as a complete target word is recognized
-		if len(strings.TrimSpace(dec.VisualTarget)) >= 4 {
-			canFireMidSpeech = true
+		canFireMidSpeech := !isLastClause
+		if isLastClause {
+			switch dec.Kind {
+			case router.ActionOpenApp, router.ActionOpenURL, router.ActionScroll, router.ActionHotkey,
+				router.ActionUndo, router.ActionClickAt, router.ActionCancel, router.ActionConfirm:
+				// Don't prematurely fire web search while user is still speaking the query!
+				if dec.SearchQuery == "" {
+					canFireMidSpeech = true
+				}
+			case router.ActionClickTarget:
+				if len(strings.TrimSpace(dec.VisualTarget)) >= 4 {
+					canFireMidSpeech = true
+				}
+			}
 		}
-	}
 
-	if !ev.IsFinal && !ev.SpeechFinal && !canFireMidSpeech {
-		return
-	}
+		if !clauseComplete && !canFireMidSpeech {
+			break
+		}
 
-	sig := fmt.Sprintf("%s:%s:%s:%s:%v", dec.Kind, dec.AppName, dec.URL, dec.VisualTarget, dec.Keys)
-	e.wakeMu.Lock()
-	if e.streamTurnFired || e.streamLastSig == sig {
+		sig := fmt.Sprintf("%d:%s:%s:%s:%s:%v", idx, dec.Kind, dec.AppName, dec.URL, dec.VisualTarget, dec.Keys)
+		e.wakeMu.Lock()
+		if e.streamFiredClauses > idx || e.streamLastSig == sig {
+			e.wakeMu.Unlock()
+			continue
+		}
+		e.streamFiredClauses = idx + 1
+		e.streamLastSig = sig
 		e.wakeMu.Unlock()
-		return
-	}
-	e.streamTurnFired = true
-	e.streamLastSig = sig
-	e.wakeMu.Unlock()
-	e.closeWakeWindow()
+		e.closeWakeWindow()
 
-	tag := "FINAL"
-	if !ev.IsFinal {
-		tag = "LIVE-SOFORT"
-	}
-	fmt.Printf("[LUNO %s] %q -> %s\n", tag, cmdText, dec.Reason)
-
-	ep := e.epoch.Add(1)
-	tStart := ev.ReceivedAt
-	go func() {
-		if err := e.executeDecision(ctx, ep, dec, tStart); err != nil {
-			fmt.Printf("[FEHLER] %v\n", err)
-			e.overlay.SetStatus(win32.StateError, "FEHLER")
-			time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
-			return
+		tag := "FINAL"
+		if !ev.IsFinal && !ev.SpeechFinal {
+			tag = "LIVE-SOFORT"
 		}
-		e.refreshIdleHUD()
-	}()
+		fmt.Printf("[LUNO %s] %q -> %s\n", tag, clause, dec.Reason)
+
+		ep := e.epoch.Add(1)
+		tStart := ev.ReceivedAt
+		clauseCopy := clause
+		decCopy := dec
+		go func() {
+			if err := e.executeDecision(ctx, ep, clauseCopy, decCopy, tStart); err != nil {
+				fmt.Printf("[FEHLER] %v\n", err)
+				e.overlay.SetStatus(win32.StateError, "FEHLER")
+				time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
+				return
+			}
+			e.refreshIdleHUD()
+		}()
+	}
+}
+
+func (e *Engine) routeWithContext(utterance string) router.Decision {
+	// 1. Check natural German correction against recent context ("Nee JEV drive", "Lieber auf YouTube")
+	if prev, ok := e.getRecentContext(45 * time.Second); ok {
+		if corr := router.ParseCorrectionDE(utterance); corr.IsCorrection {
+			if dec, resolved := router.ResolveCorrection(corr, prev, win32.MatchKnownApp); resolved {
+				return dec
+			}
+		}
+	}
+	return router.RouteGerman(utterance, win32.MatchKnownApp)
+}
+
+func (e *Engine) recordActionContext(utterance string, dec router.Decision) {
+	e.ctxMu.Lock()
+	defer e.ctxMu.Unlock()
+	e.lastCtx = router.LastActionContext{
+		Utterance:    utterance,
+		Kind:         dec.Kind,
+		AppName:      dec.AppName,
+		URL:          dec.URL,
+		SearchEngine: dec.SearchEngine,
+		SearchQuery:  dec.SearchQuery,
+		TypedText:    dec.Text,
+		VisualTarget: dec.VisualTarget,
+	}
+	e.lastCtxAt = time.Now()
+	summary := fmt.Sprintf("Nutzer: %q -> %s", utterance, dec.Reason)
+	if dec.URL != "" {
+		summary += " (" + dec.URL + ")"
+	} else if dec.AppName != "" {
+		summary += " (" + dec.AppName + ")"
+	}
+	e.recentTurns = append(e.recentTurns, summary)
+	if len(e.recentTurns) > 4 {
+		e.recentTurns = e.recentTurns[len(e.recentTurns)-4:]
+	}
+}
+
+func (e *Engine) getRecentContext(ttl time.Duration) (router.LastActionContext, bool) {
+	e.ctxMu.Lock()
+	defer e.ctxMu.Unlock()
+	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > ttl {
+		return router.LastActionContext{}, false
+	}
+	return e.lastCtx, true
+}
+
+func (e *Engine) hasRecentContext(ttl time.Duration) bool {
+	_, ok := e.getRecentContext(ttl)
+	return ok
+}
+
+func (e *Engine) recentTurnsPrompt() string {
+	e.ctxMu.Lock()
+	defer e.ctxMu.Unlock()
+	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > 60*time.Second || len(e.recentTurns) == 0 {
+		return ""
+	}
+	return strings.Join(e.recentTurns, "\n")
+}
+
+// SimulateSay feeds a scripted sentence word-by-word at ~2.5 words/s (splitting on "...")
+// into the real live streaming clause & context engine for fast reproducible testing.
+func (e *Engine) SimulateSay(ctx context.Context, script string) error {
+	win32.EnablePerMonitorDPIV2()
+	defer e.capturer.Close()
+
+	fmt.Printf("=== STURZFLUG --say Simulation (%s) ===\n", map[bool]string{true: "DRY-RUN", false: "LIVE"}[e.dryRun.Load()])
+	fmt.Printf("Skript: %q\n\n", script)
+
+	turns := strings.Split(script, "...")
+	t0 := time.Now()
+	for ti, rawTurn := range turns {
+		words := strings.Fields(strings.TrimSpace(rawTurn))
+		if len(words) == 0 {
+			continue
+		}
+		var built []string
+		for wi, w := range words {
+			built = append(built, w)
+			partial := strings.Join(built, " ")
+			isEnd := wi == len(words)-1
+			fmt.Printf("  [+%4dms] stream(final=%v): %q\n", time.Since(t0).Milliseconds(), isEnd, partial)
+			e.handleStreamEvent(ctx, stt.StreamEvent{
+				Transcript:  partial,
+				IsFinal:     isEnd,
+				SpeechFinal: isEnd,
+				Confidence:  0.98,
+				ReceivedAt:  time.Now(),
+			})
+			if !isEnd {
+				time.Sleep(380 * time.Millisecond) // ~2.6 words/s realistic speech cadence
+			}
+		}
+		if ti < len(turns)-1 {
+			time.Sleep(550 * time.Millisecond)
+		}
+	}
+	time.Sleep(600 * time.Millisecond)
+	return nil
 }
 
 func (e *Engine) handleWakeUtterance(ctx context.Context, ep uint64, utt win32.Utterance) {
@@ -403,8 +535,8 @@ func (e *Engine) handleWakeUtterance(ctx context.Context, ep uint64, utt win32.U
 	fmt.Printf("[LUNO GEHÖRT] %q (%.0f ms via %s | %.2fs Audio, Peak %.3f)\n",
 		cmdText, sttRes.LatencyMs, sttRes.Provider, utt.DurSec, utt.RawPeak)
 
-	dec := router.RouteGerman(cmdText, win32.MatchKnownApp)
-	if err := e.executeDecision(ctx, ep, dec, t0); err != nil {
+	dec := e.routeWithContext(cmdText)
+	if err := e.executeDecision(ctx, ep, cmdText, dec, t0); err != nil {
 		fmt.Printf("[FEHLER] %v\n", err)
 		e.overlay.SetStatus(win32.StateError, "FEHLER")
 		time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
@@ -453,8 +585,8 @@ func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint6
 	}
 	fmt.Printf("[GEHÖRT] %q (%.0f ms via %s | %.2fs Audio, Peak %.3f)\n", text, sttRes.LatencyMs, sttRes.Provider, durSec, rawPeak)
 
-	dec := router.RouteGerman(text, win32.MatchKnownApp)
-	if err := e.executeDecision(ctx, ep, dec, t0); err != nil {
+	dec := e.routeWithContext(text)
+	if err := e.executeDecision(ctx, ep, text, dec, t0); err != nil {
 		fmt.Printf("[FEHLER] %v\n", err)
 		e.overlay.SetStatus(win32.StateError, "FEHLER")
 		time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
@@ -463,7 +595,7 @@ func (e *Engine) handleUtterance(ctx context.Context, ep uint64, sessionID uint6
 	e.refreshIdleHUD()
 }
 
-func (e *Engine) executeDecision(ctx context.Context, ep uint64, dec router.Decision, tStart time.Time) error {
+func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance string, dec router.Decision, tStart time.Time) error {
 	if e.isStale(ep) {
 		return nil
 	}
@@ -481,7 +613,7 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, dec router.Deci
 			return nil
 		}
 		pend.decision.Destructive = false
-		return e.executeDecision(ctx, ep, pend.decision, tStart)
+		return e.executeDecision(ctx, ep, utterance, pend.decision, tStart)
 	}
 	if dec.Kind == router.ActionCancel {
 		e.clearPendingConfirm()
@@ -505,6 +637,7 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, dec router.Deci
 		return nil
 
 	case router.ActionOpenApp:
+		e.recordActionContext(utterance, dec)
 		if e.dryRun.Load() {
 			fmt.Printf("[DRY-RUN] App öffnen/fokussieren: %s\n", dec.AppName)
 			return nil
@@ -518,6 +651,7 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, dec router.Deci
 		return nil
 
 	case router.ActionOpenURL:
+		e.recordActionContext(utterance, dec)
 		if e.dryRun.Load() {
 			fmt.Printf("[DRY-RUN] URL öffnen: %s\n", dec.URL)
 			return nil
@@ -530,9 +664,15 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, dec router.Deci
 		return nil
 
 	case router.ActionTypeText:
+		isReplace := strings.HasPrefix(dec.Reason, "Korrektur")
+		e.recordActionContext(utterance, dec)
 		if e.dryRun.Load() {
 			fmt.Printf("[DRY-RUN] Tippen: %q\n", dec.Text)
 			return nil
+		}
+		if isReplace {
+			_ = win32.PressHotkey([]string{"ctrl", "z"})
+			time.Sleep(40 * time.Millisecond)
 		}
 		if err := win32.TypeText(dec.Text, func() bool { return e.isStale(ep) }); err != nil {
 			return err
@@ -598,9 +738,11 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, dec router.Deci
 		return nil
 
 	case router.ActionClickTarget:
+		e.recordActionContext(utterance, dec)
 		return e.groundAndClick(ctx, ep, dec.VisualTarget, dec.ClickButton, dec.NeedsCursorHalo, tStart)
 
 	case router.ActionNeedsPlan:
+		e.recordActionContext(utterance, dec)
 		return e.runPlannedTask(ctx, ep, dec.Text, dec.NeedsCursorHalo, tStart)
 	}
 	return nil
@@ -723,7 +865,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		activeTitle = "[geschütztes Fenster]"
 	}
 
-	steps, provider, err := e.planner.Plan(ctx, utterance, activeTitle)
+	steps, provider, err := e.planner.Plan(ctx, utterance, activeTitle, e.recentTurnsPrompt())
 	if err != nil {
 		return fmt.Errorf("Planung fehlgeschlagen (%s): %w", provider, err)
 	}
