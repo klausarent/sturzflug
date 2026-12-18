@@ -35,8 +35,10 @@ dazwischen, Explorer-Testdatei öffnen, Edge-Formular lokal ausfüllen
 (niemals absenden), Tab öffnen + Strg+Tab zurück, Fensterwechsel per
 HWND, optional `sturzflug.exe doctor --ping=false` und
 `--say`-Dry-Run. Ergebnis als JSON in
-`C:\Users\info\sturzflug-test\harness-results.json`, Exit-Code 1 bei
-jedem Fehlschlag.
+`C:\Users\info\sturzflug-test\harness-results.json`. Exit-Codes:
+0 = alles grün, 1 = echter Fehlschlag, 3 = kein Fehlschlag, aber
+maschinenspezifische Befunde (`machine-finding`, s. u.) – Suite
+zählt dann nicht als grün.
 
 Voraussetzung: interaktive Desktop-Session (Session 1). Über SSH
 landet man in Session 0 ohne Desktop, deshalb per geplanter Aufgabe
@@ -107,9 +109,83 @@ Koordinaten physisch.
 - UIPI-Falle: geplante Aufgabe mit RunLevel Highest kann keine
   Eingaben an normale Apps senden; Limited verwenden (oben).
 
+## Explorer-Szenario: Harness-Fix, Live-Lauf steht aus (2026-12-18 abends)
+
+Das alte Szenario konnte drei Ursachen nicht unterscheiden und
+hatte zwei eigene Schwächen: Es suchte nur nach einem
+Notepad-Tab/Fenstertitel mit Dateiname (ein anderer Editor, ein
+neues Fenster ohne Tab oder ein App-Auswahl-Dialog wären unsichtbar
+geblieben), wartete fix 2 s + 3 s statt zu pollen (AppX-Kaltstart),
+und klickte nach dem Selektieren noch einmal auf die bereits
+selektierte Datei – das kann im Explorer den Umbenennen-Modus
+starten, Enter bestätigt dann die Umbenennung statt zu öffnen.
+
+Neues Verhalten (`real-explorer-open`):
+
+- Vor dem Öffnen wird ein Fenster-Snapshot genommen (HWND/Titel/
+  Prozess), danach bis 8 s (Enter) bzw. 12 s (Shell-Open-Fallback)
+  gepollt: Dateiname in Tab oder Fenstertitel beliebiger App =
+  bestanden; App-Chooser (DE/EN-Titel oder `OpenWith`-Prozess) =
+  eigener Befund, wird per Esc geschlossen, ohne eine Standard-App
+  zu wählen; neues Fenster ohne Dateiname oder gar nichts =
+  eigener Befund mit Fenstertitel bzw. `.txt`-Zuordnung
+  (UserChoice-ProgId + `shell\open\command`, nur lesend) im Detail.
+- Solche maschinenspezifischen Befunde haben Status
+  `machine-finding`: Sie zählen nicht als bestanden, die Suite ist
+  damit nicht grün (Exit-Code 3; 1 = echter Fehler, 0 = alles
+  grün), werden aber klar von einem Sturzflug-Fehler getrennt.
+- Cleanup schließt nur SFTEST-Tabs oder von diesem Lauf erzeugte
+  Fenster, niemals ein vorbestehendes Editor-Fenster.
+- Gezielter Wiederholungslauf nur dieses Szenarios (Fokus-Diebstahl
+  Sekunden statt Minuten): `-Only Explorer` (weitere Werte:
+  `Notepad`, `Edge`, `Switch`, `Exe`; ohne `-Only` volle Suite).
+
+**Noch nicht live verifiziert:** Der Fix ist lokal committet, aber
+der Wiederholungslauf auf strategiert-1 steht aus – aus der
+Hintergrund-Session, in der der Fix entstand, war die SSH-Brücke
+egress-gesperrt (403), und es wurde keine Registry-/Standard-App-
+Änderung an der Maschine vorgenommen. Bis zum Lauf gilt weiter
+14/15, Klaus' Bedingung „alle Tests grün“ ist **nicht** erfüllt.
+Nächster Schritt: Harness auf strategiert-1 kopieren, geplante
+Aufgabe wie oben mit `-Only Explorer` starten; das Ergebnis-JSON
+enthält dann Zuordnung + Befund im Klartext. Danach volle Suite.
+Die echte Sprachkette bleibt in jedem Fall manueller Test.
+
 ## Bekannte Grenzen
 
 - `doctor`/`--say` prüfen Start, Display/DPI, UIA und Routing im
   Dry-Run, nicht Mikrofon, Wakeword oder Cloud-Planer.
 - Echte Sprachkette (Luno → STT → Aktion) bleibt manueller Test,
   nachdem diese Suite grün ist.
+
+## Web-Navigation + Latenz (2026-12-18 abends, strategiert-1)
+
+`tools/test-harness/web-nav-harness.ps1`: YouTube (öffnen, Suche,
+Video per InvokePattern öffnen, Pause, zurück), Gemini (Login-Wall
+im frischen Testprofil = machine-finding, keine Zugangsdaten),
+KlausOS Prod (11 Routen nur lesend), `--say` Dry-Run-Proben,
+`doctor`-Phasen. Ergebnis Lauf 3: **27/28 bestanden, 0 Fehler,
+1 machine-finding (Gemini-Login), 0 Exceptions.** Vorher 23/26
+mit 2 Fehlern + 1 Exception (Ollama-404 bei „schließ das“, durch
+Modell-Discovery gefixt; YouTube-Video-Klick per Koordinaten
+scheiterte, InvokePattern trifft in 434 ms statt 20 s Timeout).
+
+Gemessene Zeiten (Lauf 3): YouTube öffnen 814 ms, Suche 2.818 ms
+(Suchbox nicht per UIA sichtbar, URL-Weg), UIA-Vollscan 52–66 ms
+(300+ Elemente), Video öffnen 434 ms, zurück 77 ms. KlausOS je
+Route ~2,0–2,3 s (dominiert von Adressleisten-Tippen per SendKeys
++ Seitenladezeit, UIA-Scan nur 11–29 ms). `--say` Dry-Run inkl.
+Prozessstart 1,4 s (Tier-0) bis 3,0 s (Planer-Pfad), doctor:
+UIA 17–34 ms, Capture 74–115 ms.
+
+Latenz-Fixes im Produkt: Reobserve-Settle wartet nur noch bei
+Fensterwechsel-Plänen (open_app/open_url) bis 1,1 s; Same-Window-
+Aktionen settlen 180 ms statt ~1,22 s pro Durchlauf. Open-Window-
+Summaries laufen parallel zum UIA-Snapshot. `[LATENZ]`-Zeile je
+Planer-Durchlauf (Snapshot/Planer/Gesamt). Ollama-Modell-Discovery
+nach 404 statt Dauerfehler.
+
+Explorer `-Only Explorer` Lauf 2: weiter machine-finding
+(Shell-Open erzeugt kein Editor-Fenster mit Dateiname auf dieser
+Maschine, `.txt` → Notepad-AppX). Kein Sturzflug-Fehler, auf
+Denebola gegenprüfen. Suite damit nicht vollständig grün.
