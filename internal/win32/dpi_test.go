@@ -35,4 +35,14 @@ func TestWAVEncodingAndResample(t *testing.T) {
 	if len(wav) != 44+len(out)*2 || string(wav[0:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
 		t.Fatalf("invalid WAV header/length: len=%d", len(wav))
 	}
+
+	// TrimSilencePCM16 should strip leading/trailing zeros while keeping padding around speech.
+	padded := make([]int16, 4000)
+	for i := 1800; i < 2200; i++ {
+		padded[i] = 10000
+	}
+	trimmed := TrimSilencePCM16(padded, 0.05, 100)
+	if len(trimmed) >= 1000 || len(trimmed) < 500 {
+		t.Fatalf("unexpected trimmed length: %d", len(trimmed))
+	}
 }

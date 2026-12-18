@@ -28,6 +28,7 @@ func TestRouteGermanTier0(t *testing.T) {
 		{"wechsel zu Outlook", ActionOpenApp, "outlook"},
 		{"Esmecron", ActionNone, ""},
 		{"After Chrome", ActionNone, ""},
+		{"That's McCrone.", ActionNone, ""},
 		{"Chatbox", ActionClickTarget, "Chatbox"},
 		{"geh auf heise punkt de", ActionOpenURL, "https://heise.de"},
 		{"öffne YouTube", ActionOpenURL, "https://www.youtube.com"},

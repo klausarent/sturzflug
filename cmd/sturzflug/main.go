@@ -96,6 +96,7 @@ func runAssistant(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "Nur simulieren, keine echten Klicks/Eingaben senden")
 	noOverlay := fs.Bool("no-overlay", false, "Win32-HUD deaktivieren")
 	noPrivacy := fs.Bool("no-privacy-guard", false, "Passwortmanager-Schutz deaktivieren")
+	sttFlag := fs.String("stt", "", "STT-Provider überschreiben (cf-nova3, cf-whisper, openai-compat)")
 	cfgPath := fs.String("config", "", "Pfad zur config.json")
 	_ = fs.Parse(args)
 
@@ -111,6 +112,9 @@ func runAssistant(args []string) error {
 	}
 	if *noPrivacy {
 		cfg.PrivacyGuard = false
+	}
+	if strings.TrimSpace(*sttFlag) != "" {
+		cfg.STTProvider = strings.TrimSpace(*sttFlag)
 	}
 
 	if !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {

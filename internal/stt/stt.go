@@ -145,9 +145,12 @@ func (c *Client) transcribeCFWhisper(ctx context.Context, wav []byte) (Result, e
 	}
 	t0 := time.Now()
 	payload := map[string]any{
-		"audio":          base64.StdEncoding.EncodeToString(wav),
-		"language":       c.opts.Language,
-		"initial_prompt": "Windows 11 Desktop-Steuerung auf Deutsch: Chrome, Outlook, Explorer, Terminal, Antigravity, Chatbox, Suchfeld, rückgängig, abbrechen, dort drüben.",
+		"audio":                      base64.StdEncoding.EncodeToString(wav),
+		"language":                   c.opts.Language,
+		"task":                       "transcribe",
+		"vad_filter":                 true,
+		"condition_on_previous_text": false,
+		"initial_prompt":             "Deutsche Windows-Sprachbefehle: Öffne Chrome, öffne Outlook, geh auf heise punkt de, such auf YouTube nach, klick auf die Chatbox, schreib, scroll runter, rückgängig, abbrechen, dort drüben.",
 	}
 	raw, _ := json.Marshal(payload)
 	endpoint := fmt.Sprintf(

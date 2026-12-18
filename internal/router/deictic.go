@@ -36,11 +36,6 @@ var deicticSingleTokensDE = map[string]bool{
 	"dieser": true,
 	"diesem": true,
 	"drüben": true,
-	// Also handle occasional English mix-ins smoothly
-	"here":  true,
-	"there": true,
-	"this":  true,
-	"that":  true,
 }
 
 // ContainsDeicticDE reports whether a German (or mixed DE/EN) spoken phrase references

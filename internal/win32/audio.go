@@ -308,12 +308,19 @@ func (a *AudioRecorder) EndPTT(sessionID uint64, postRollMs int) ([]byte, float6
 	if len(samples) < targetSampleRate/5 { // < 200 ms
 		return nil, 0, 0, errors.New("aufnahme zu kurz (< 200 ms)")
 	}
-	peak := NormalizePCM16(samples)
+	HighPass85Hz(samples)
+	rawPeak := PeakPCM16(samples)
 	durSec := float64(len(samples)) / float64(targetSampleRate)
-	if peak < 0.004 {
-		return nil, durSec, peak, errors.New("kein sprachsignal erkannt (stille)")
+	if rawPeak < 0.004 {
+		return nil, durSec, rawPeak, errors.New("kein sprachsignal erkannt (stille)")
 	}
-	return EncodeWAV16kMono(samples), durSec, peak, nil
+	trimmed := TrimSilencePCM16(samples, 0.015, targetSampleRate*120/1000)
+	if len(trimmed) >= targetSampleRate/5 {
+		samples = trimmed
+		durSec = float64(len(samples)) / float64(targetSampleRate)
+	}
+	NormalizePCM16(samples)
+	return EncodeWAV16kMono(samples), durSec, rawPeak, nil
 }
 
 // LastRMS returns the latest normalized input RMS level [0..1] for diagnostics.
@@ -397,15 +404,12 @@ func convertTo16kMono(raw []byte, srcRate, srcChannels int) []int16 {
 		return nil
 	}
 
+	// Use Channel 0 only on stereo/multi-channel laptop mic arrays to prevent L+R phase
+	// cancellation (comb filtering) on high-frequency German consonants (f, s, ch, k, ö).
 	mono := make([]int16, nFrames)
 	for i := 0; i < nFrames; i++ {
-		var sum int32
 		base := i * frameBytes
-		for ch := 0; ch < srcChannels; ch++ {
-			off := base + ch*2
-			sum += int32(int16(binary.LittleEndian.Uint16(raw[off : off+2])))
-		}
-		mono[i] = int16(sum / int32(srcChannels))
+		mono[i] = int16(binary.LittleEndian.Uint16(raw[base : base+2]))
 	}
 
 	if srcRate == targetSampleRate {
@@ -450,8 +454,29 @@ func convertTo16kMono(raw []byte, srcRate, srcChannels int) []int16 {
 	return out
 }
 
-// NormalizePCM16 applies gentle peak auto-gain (up to 10x, target 0.72 full-scale) and returns raw peak [0..1].
-func NormalizePCM16(samples []int16) float64 {
+// HighPass85Hz removes DC offset and low-frequency laptop fan rumble (< 85 Hz) at 16 kHz.
+func HighPass85Hz(samples []int16) {
+	if len(samples) < 2 {
+		return
+	}
+	const alpha = 0.967 // rc = 1/(2*pi*85), alpha = rc / (rc + 1/16000)
+	var prevX, prevY float64
+	for i, s := range samples {
+		x := float64(s)
+		y := alpha * (prevY + x - prevX)
+		prevX = x
+		prevY = y
+		if y > 32767 {
+			y = 32767
+		} else if y < -32768 {
+			y = -32768
+		}
+		samples[i] = int16(math.Round(y))
+	}
+}
+
+// PeakPCM16 returns the maximum absolute sample amplitude in [0..1].
+func PeakPCM16(samples []int16) float64 {
 	var maxAbs int32
 	for _, s := range samples {
 		v := int32(s)
@@ -462,7 +487,48 @@ func NormalizePCM16(samples []int16) float64 {
 			maxAbs = v
 		}
 	}
-	rawPeak := float64(maxAbs) / 32768.0
+	return float64(maxAbs) / 32768.0
+}
+
+// TrimSilencePCM16 strips leading and trailing silence below relThreshold*peak while keeping padSamples around speech.
+func TrimSilencePCM16(samples []int16, relThreshold float64, padSamples int) []int16 {
+	peak := PeakPCM16(samples)
+	if peak <= 0 {
+		return samples
+	}
+	thresh := int32(math.Max(220.0, peak*32768.0*relThreshold))
+	first, last := -1, -1
+	for i, s := range samples {
+		v := int32(s)
+		if v < 0 {
+			v = -v
+		}
+		if v >= thresh {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 || last < first {
+		return samples
+	}
+	s0 := first - padSamples
+	if s0 < 0 {
+		s0 = 0
+	}
+	s1 := last + padSamples + 1
+	if s1 > len(samples) {
+		s1 = len(samples)
+	}
+	out := make([]int16, s1-s0)
+	copy(out, samples[s0:s1])
+	return out
+}
+
+// NormalizePCM16 applies gentle peak auto-gain (up to 10x, target 0.72 full-scale) and returns raw peak [0..1].
+func NormalizePCM16(samples []int16) float64 {
+	rawPeak := PeakPCM16(samples)
 	if rawPeak < 0.004 || rawPeak >= 0.65 {
 		return rawPeak
 	}
