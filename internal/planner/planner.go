@@ -100,6 +100,9 @@ type Options struct {
 type Planner struct {
 	opts   Options
 	client *http.Client
+	// discoveredModel caches the installed Ollama model found after a
+	// 404 for the configured one, so the retry cost is paid once.
+	discoveredModel string
 }
 
 // New constructs a Planner with persistent HTTP keep-alive.
@@ -222,8 +225,25 @@ func (p *Planner) PlanWithScreen(ctx context.Context, utterance, screenContext, 
 }
 
 func (p *Planner) callOllama(ctx context.Context, userMsg string) (string, error) {
+	model := p.opts.OllamaModel
+	if p.discoveredModel != "" {
+		model = p.discoveredModel
+	}
+	out, status, err := p.callOllamaModel(ctx, userMsg, model)
+	if status == http.StatusNotFound && p.discoveredModel == "" {
+		// Configured model not installed: discover what is there and
+		// retry once instead of failing every planner call with 404.
+		if found, derr := discoverOllamaModel(ctx, p.client, p.opts.OllamaURL, model); derr == nil && found != model {
+			p.discoveredModel = found
+			out, _, err = p.callOllamaModel(ctx, userMsg, found)
+		}
+	}
+	return out, err
+}
+
+func (p *Planner) callOllamaModel(ctx context.Context, userMsg, model string) (string, int, error) {
 	payload := map[string]any{
-		"model":  p.opts.OllamaModel,
+		"model":  model,
 		"stream": false,
 		"options": map[string]any{
 			"temperature": 0.0,
@@ -237,17 +257,17 @@ func (p *Planner) callOllama(ctx context.Context, userMsg string) (string, error
 	raw, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(p.opts.OllamaURL, "/")+"/api/chat", bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("Ollama HTTP %d", resp.StatusCode)
+		return "", resp.StatusCode, fmt.Errorf("Ollama HTTP %d", resp.StatusCode)
 	}
 	var parsed struct {
 		Message struct {
@@ -255,9 +275,9 @@ func (p *Planner) callOllama(ctx context.Context, userMsg string) (string, error
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", err
+		return "", resp.StatusCode, err
 	}
-	return parsed.Message.Content, nil
+	return parsed.Message.Content, resp.StatusCode, nil
 }
 
 func (p *Planner) callCFLLM(ctx context.Context, userMsg string) (string, error) {
