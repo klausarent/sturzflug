@@ -73,7 +73,7 @@ var (
 	reSearchEnd        = regexp.MustCompile(`(?i)^(.+?)\s+(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)$`)
 	reSearch2          = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
 	reSpelledTail      = regexp.MustCompile(`(?i)^(.*?)(?:,|\s+)\s*([a-zäöü](?:\s+[a-zäöü]){2,11})$`)
-	reOpen       = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
+	reOpen       = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|open|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
 	reOpenAfter  = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
 	reClick      = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
 	reDomain     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)

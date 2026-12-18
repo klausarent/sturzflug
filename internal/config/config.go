@@ -50,15 +50,15 @@ type Config struct {
 // Default returns sensible German-first defaults for Windows 11.
 func Default() Config {
 	return Config{
-		STTProvider:     "cf-nova3",
-		STTModel:        "@cf/deepgram/nova-3",
-		Language:        "de",
-		ClefModel:       "@cf/cloudflare/clef-2",
-		GrounderMaxW:    960,
-		GrounderMaxH:    600,
-		GrounderQuality: 75,
+		STTProvider:       "cf-whisper",
+		STTModel:          "@cf/openai/whisper-large-v3-turbo",
+		Language:          "de",
+		ClefModel:         "@cf/cloudflare/clef-2",
+		GrounderMaxW:      960,
+		GrounderMaxH:      600,
+		GrounderQuality:   75,
 		PlannerMode:       "auto",
-		LocalSelectorMode: "shadow",
+		LocalSelectorMode: "active",
 		OllamaURL:         "http://127.0.0.1:11434",
 		OllamaModel:     "qwen2.5:3b",
 		CFPlannerModel:  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",

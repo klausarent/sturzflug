@@ -669,6 +669,7 @@ func (e *Engine) handleWakeUtterance(ctx context.Context, utt win32.Utterance) {
 	if text == "" {
 		return
 	}
+	fmt.Printf("[GEHÖRT] %q (%.0f ms via %s | %.2fs Audio)\n", text, sttRes.LatencyMs, sttRes.Provider, utt.DurSec)
 	// Pass the long-lived parent ctx so handleStreamEvent's beginTurn creates a fresh non-cancelled turn!
 	e.handleStreamEvent(ctx, stt.StreamEvent{
 		Transcript:  text,

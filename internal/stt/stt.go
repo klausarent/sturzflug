@@ -151,7 +151,7 @@ func (c *Client) transcribeCFWhisper(ctx context.Context, wav []byte) (Result, e
 		"beam_size":                  1,
 		"vad_filter":                 false,
 		"condition_on_previous_text": false,
-		"initial_prompt":             "Luno, öffne Chrome. Luno, öffne Outlook. Luno, geh auf heise punkt de. Luno, such auf YouTube nach. Luno, klick auf die Chatbox. Luno, schreib. Luno, scroll runter. Luno, rückgängig. Luno, abbrechen.",
+		"initial_prompt":             "Luno, öffne Chrome. Luno, öffne Antigravity. Luno, öffne Outlook. Luno, wechsle zu Chrome. Luno, geh auf heise punkt de. Luno, such auf YouTube nach. Luno, klick auf die Chatbox. Luno, schreib. Luno, scroll runter. Luno, rückgängig. Luno, abbrechen.",
 	}
 	raw, _ := json.Marshal(payload)
 	endpoint := fmt.Sprintf(

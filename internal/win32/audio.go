@@ -28,7 +28,7 @@ const (
 	numWaveBuffers    = 8
 	preRollSamples    = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Luno"/"Öff...") is never clipped
 	maxCaptureSamples = targetSampleRate * 14
-	vadSilenceChunks  = 16 // 16 * 40ms = 640 ms trailing silence ends a hands-free utterance
+	vadSilenceChunks  = 12 // 12 * 40ms = 480 ms trailing silence ends a hands-free utterance
 	vadOnsetChunks    = 2  // 2 * 40ms = 80 ms speech onset debounce
 )
 
