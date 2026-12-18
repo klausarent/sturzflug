@@ -82,6 +82,17 @@ type Signals struct {
 	SnapshotMaxAge     time.Duration
 	PlannedFingerprint string
 	CurrentFingerprint string
+	// WindowChanged: Das aktive Fenster ist nicht mehr das des
+	// Snapshots (Engine vergleicht HWNDs; unbekannt/0 zählt nicht
+	// als Wechsel, sonst False Blocks bei flakiger Abfrage).
+	WindowChanged bool
+	// TargetGone/TargetMovedPx aus der Element-Revalidierung kurz
+	// vor Mouse-Down: Ziel im frischen Snapshot weg oder um so viele
+	// Pixel gewandert. TargetMaxMovePx <= 0 heißt Default (400).
+	TargetName      string
+	TargetGone      bool
+	TargetMovedPx   int
+	TargetMaxMovePx int
 }
 
 // Judgment ist Urteil plus maschinenlesbarer Grund und, wo nötig,
@@ -90,6 +101,7 @@ type Judgment struct {
 	Verdict  Verdict
 	Reason   string // stabiler Code, z. B. "ambiguous_reference"
 	Question string // nur bei Clarify/Confirm gesetzt
+	Message  string // deutsche Meldung an den Nutzer, bei AbortStale gesetzt
 }
 
 // Judge bildet das Urteil. Reihenfolge ist Absicht:
@@ -105,12 +117,8 @@ func Judge(s Signals) Judgment {
 	if s.GoalReached {
 		return Judgment{Verdict: Done, Reason: "goal_reached"}
 	}
-	if s.SnapshotMaxAge > 0 && s.SnapshotAge > s.SnapshotMaxAge {
-		return Judgment{Verdict: AbortStale, Reason: "snapshot_too_old"}
-	}
-	if s.PlannedFingerprint != "" && s.CurrentFingerprint != "" &&
-		s.PlannedFingerprint != s.CurrentFingerprint {
-		return Judgment{Verdict: AbortStale, Reason: "fingerprint_changed"}
+	if j, stale := staleJudgment(s); stale {
+		return j
 	}
 	if s.Privacy.Blocked {
 		return Judgment{Verdict: Abort, Reason: "privacy_blocked"}

@@ -16,8 +16,8 @@ Modellaufruf, keine Kosten.
 - Signale kommen aus dem Bestand, nichts doppelt erfunden:
   Referenzauflösung (`conversation.ResolveReference`), Risiko-Flag und
   Klickziel des Tier-0-Routers, Privacy-Guard (`privacy.Check`),
-  Schleifenwächter (`loopguard`), Zielprüfung, Snapshot-Alter und
-  Bildschirm-Fingerprints.
+  Schleifenwächter (`loopguard`), Zielprüfung, Snapshot-Alter,
+  Fensterwechsel, Ziel-Revalidierung und Bildschirm-Fingerprints.
 - Priorität: `done` vor allem, `abort_stale` vor Rückfrage/Bestätigung
   (eine Frage auf veralteter Grundlage wäre selbst falsch), `abort`
   (Privacy/Schleife) vor Fragen, `clarify` vor `confirm` (erst klären,
@@ -111,15 +111,71 @@ und `internal/decision/clarified_test.go` (Excel/Outlook Ende-zu-Ende
 auf Logikebene, Verb-Abbildung, riskantes Ziel bleibt
 bestätigungspflichtig).
 
+## abort_stale-Gate in der Engine
+
+Verdrahtet, deterministisch, ohne Modellaufruf für das Urteil selbst.
+Signale: Fensterwechsel seit Snapshot (HWND-Vergleich, unbekannt/0
+zählt nicht als Wechsel), Snapshot-Alter, Ziel weg/gewandert aus der
+Element-Revalidierung. Gründe: `window_changed`, `target_gone`,
+`target_moved`, `snapshot_too_old`, `fingerprint_changed`, jeweils
+mit deutscher Meldung (`Judgment.Message`, als `decision.StaleError`
+durch die Engine getragen).
+
+- Planer (`runPlannedTask`): Vor der Ausführung eines Plans, dessen
+  erste wirkende Operation fenstergebunden ist (`click_id`,
+  `click_target`, `type`, `hotkey`, `scroll`), prüft das Gate
+  Fensterwechsel und Snapshot-Alter (Grenze 20 s). Das schützt
+  erstmals auch `type`/`hotkey`/`scroll`, die `applyClick` nicht
+  absichert. Pläne, die mit `open_app`/`open_url` selbst das Fenster
+  wechseln, sind nicht gebunden. Bei `abort_stale` wird begrenzt neu
+  beobachtet und neu geplant (max. 2-mal, mit Hinweis im
+  Planer-Prompt), danach ehrlicher Abbruch mit Meldung statt
+  Token-Loop.
+- Element-Revalidierung (`revalidateClickTarget`, Planer und Live):
+  Ziel weg oder > 400 px gewandert heißt jetzt `abort_stale` über
+  `Judge` statt Ad-hoc-String; kleine Wanderung klickt weiter mit
+  frischen Koordinaten. Mitten im Plan wird abgebrochen statt neu
+  geplant, damit frühere Schritte (z. B. `type`) nicht doppelt laufen.
+- Live-Modus (`click_id`): Snapshot-Alter (Grenze 60 s) und
+  Fensterwechsel werden vor der Revalidierung geprüft; bei
+  `abort_stale` werden die Element-IDs verworfen und das Modell muss
+  `observe_screen` neu aufrufen (Antwort trägt `verdict`/`reason`).
+  Vorher war `observe_screen` -> `click_id` zeitlich unbegrenzt.
+- `applyClick`: Fensterwechsel während der Zielsuche meldet jetzt
+  ebenfalls `abort_stale (window_changed)` statt eigenem Fehlertext.
+
+Bewusste Abgrenzungen:
+
+- Der Whole-Screen-Fingerprint ist kein hartes Ausführungs-Gate:
+  Fokus-, Badge- oder Listenänderungen ändern ihn, ohne dass das Ziel
+  falsch wäre. Die feinere Prüfung ist die Element-Revalidierung.
+  `fingerprint_changed` bleibt API-Signal für künftige, weichere
+  Nutzung (z. B. nur als Prompt-Hinweis).
+- Altersgrenzen 20 s (Planer, Sanity über dem 6-s-Plan-Timeout) und
+  60 s (Live) sowie 400 px Wanderung sind Annahmen, nicht gemessen.
+- Schlägt die UIA-Revalidierung fehl oder ist leer, bleibt es beim
+  bisherigen Fail-Open (Snapshot-Koordinaten): keine Evidenz in
+  irgendeine Richtung, und jeder Klick an einer flakigen Abfrage zu
+  blockieren wäre der schlimmere False Block. Alters-/Fenster-Gate
+  begrenzen das Risiko davor.
+
+Tests: `internal/decision/stale_test.go` – Eval mit 14 frischen
+Fällen (Planer/Live-Alter inkl. Grenzwerte, Wanderung bis 400 px)
+alle `proceed`, 0 False Blocks; 8 stale Fälle alle `abort_stale` mit
+Grund und Meldung. Dazu Prioritäten, `StaleError`-Roundtrip und
+`FirstWindowBoundOp`-Tabelle. Die Engine-Verdrahtung selbst ist
+Windows-only und hier nur per Cross-Vet/Build geprüft.
+
 ## Offen / nächste Schritte
 
-1. `abort_stale` im Planer verdrahten: Fingerprint vor der Ausführung
-   gegen den Planungs-Snapshot prüfen und bei Wechsel neu beobachten
-   statt abzubrechen. Heute ist das Urteil API plus Tests; die Engine
-   nutzt weiter `revalidateClickTarget`.
-2. Zielprüfung deterministisch füttern: `GoalReached` aus
+1. Zielprüfung deterministisch füttern: `GoalReached` aus
    `conversation`-Ziel plus Bildschirmzustand setzen, statt nur über
    den leeren Plan. Braucht ein Abschluss-Kriterium pro Zieltyp.
-3. Rückfrage per TTS ausgeben, sobald es eine Sprachausgabe gibt.
-4. Windows-Echttest: „schließ das“ mit zwei offenen Apps plus Antwort „Excel“, „nochmal“
-   nach Suche/App/Klick, Confirm-Gate mit „Archivieren“.
+2. Rückfrage per TTS ausgeben, sobald es eine Sprachausgabe gibt.
+3. Windows-Echttest auf Denebola: „schließ das“ mit zwei offenen Apps
+   plus Antwort „Excel“, „nochmal“ nach Suche/App/Klick,
+   Confirm-Gate mit „Archivieren“, dazu abort_stale: während der
+   Planung das Fenster wechseln (Planer muss neu beobachten, nichts
+   ins falsche Fenster tippen/klicken), Live-`click_id` nach
+   Fensterwechsel und nach > 60 s (Modell muss neu beobachten),
+   Klickziel zwischen observe und Klick schließen/verschieben.

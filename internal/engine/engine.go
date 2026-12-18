@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1263,7 +1264,8 @@ func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr
 	if expectedHWND != 0 {
 		curFg, _ := win32.ForegroundSnapshot()
 		if curFg.HWND != expectedHWND {
-			return fmt.Errorf("aktives Fenster hat während der Zielsuche gewechselt — Klick verworfen")
+			j := decision.Judge(decision.Signals{WindowChanged: true})
+			return decision.StaleError{Judgment: j}
 		}
 	}
 	if button == "" {
@@ -1299,10 +1301,43 @@ func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr
 }
 
 type plannerScreenState struct {
-	hwnd      uintptr
-	procName  string
-	screenCtx string
-	idMap     map[int]win32.UIAElement
+	hwnd       uintptr
+	procName   string
+	screenCtx  string
+	idMap      map[int]win32.UIAElement
+	capturedAt time.Time // Snapshot-Zeitpunkt für das abort_stale-Gate
+}
+
+// Altersgrenzen für das abort_stale-Gate (Annahmen, nicht gemessen):
+// Der Planer hat ein 6-s-Timeout, 20 s ist eine reine Sanity-Grenze
+// gegen Hänger/Systemschlaf – der eigentliche Schutz im Planer ist
+// der Fensterwechsel-Check. Im Live-Modus ist observe_screen ->
+// click_id unbegrenzt alt möglich; 60 s lassen eine kurze Rückfrage
+// zu, danach muss das Modell neu beobachten (billig, kein Abbruch
+// für den Nutzer).
+const (
+	plannerSnapshotMaxAge = 20 * time.Second
+	liveSnapshotMaxAge    = 60 * time.Second
+	// Begrenzte Neu-Beobachtungen, wenn sich der Bildschirm während
+	// der Planung ändert; danach ehrlicher Abbruch statt Token-Loop.
+	maxStaleReobserves = 2
+)
+
+// staleGateSignals baut die Veraltet-Signale für einen Snapshot:
+// Alter (nur wenn Zeitstempel vorhanden) und Fensterwechsel (nur
+// wenn beide HWNDs bekannt sind – unbekannt heißt kein Einwand,
+// sonst False Blocks bei flakiger Abfrage).
+func staleGateSignals(screen plannerScreenState, maxAge time.Duration) decision.Signals {
+	sig := decision.Signals{SnapshotMaxAge: maxAge}
+	if !screen.capturedAt.IsZero() {
+		sig.SnapshotAge = time.Since(screen.capturedAt)
+	}
+	if screen.hwnd != 0 {
+		if curFg, _ := win32.ForegroundSnapshot(); curFg.HWND != 0 && curFg.HWND != screen.hwnd {
+			sig.WindowChanged = true
+		}
+	}
+	return sig
 }
 
 func uiaTypeLabel(ct int32) string {
@@ -1327,6 +1362,7 @@ func uiaTypeLabel(ct int32) string {
 }
 
 func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenState {
+	capturedAt := time.Now()
 	fg, _ := win32.ForegroundSnapshot()
 	activeTitle := strings.TrimSpace(fg.ProcessName + " — " + fg.Title)
 
@@ -1371,10 +1407,11 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 
 	if activeBlocked {
 		return plannerScreenState{
-			hwnd:      fg.HWND,
-			procName:  fg.ProcessName,
-			screenCtx: planner.FormatScreenContext("[geschütztes Fenster]", "", openWins, nil),
-			idMap:     map[int]win32.UIAElement{},
+			hwnd:       fg.HWND,
+			procName:   fg.ProcessName,
+			screenCtx:  planner.FormatScreenContext("[geschütztes Fenster]", "", openWins, nil),
+			idMap:      map[int]win32.UIAElement{},
+			capturedAt: capturedAt,
 		}
 	}
 
@@ -1434,10 +1471,11 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 	}
 
 	return plannerScreenState{
-		hwnd:      fg.HWND,
-		procName:  fg.ProcessName,
-		screenCtx: planner.FormatScreenContext(activeTitle, focusedDesc, openWins, elems),
-		idMap:     idMap,
+		hwnd:       fg.HWND,
+		procName:   fg.ProcessName,
+		screenCtx:  planner.FormatScreenContext(activeTitle, focusedDesc, openWins, elems),
+		idMap:      idMap,
+		capturedAt: capturedAt,
 	}
 }
 
@@ -1451,6 +1489,8 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 	prevFingerprint := ""
 	var lastActionAt time.Time
 	goalCheckNote := ""
+	staleReobserves := 0
+	staleNote := ""
 	for pass := 0; pass < loopguard.DefaultMaxPasses; pass++ {
 		if e.isStale(ep) || ctx.Err() != nil {
 			fmt.Println("[PLAN] Durch Benutzer/Barge-In abgebrochen.")
@@ -1475,6 +1515,14 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 		}
 		prevFingerprint = fingerprint
 		recent := e.recentTurnsPrompt()
+		if staleNote != "" {
+			if recent != "" {
+				recent += "\n" + staleNote
+			} else {
+				recent = staleNote
+			}
+			staleNote = ""
+		}
 		if pass > 0 && len(executedSummary) > 0 {
 			note := "Bereits ausgeführte Schritte: " + strings.Join(executedSummary, ", ") +
 				". Du siehst jetzt den aktualisierten Bildschirm nach diesen Schritten. Prüfe, ob das Ziel des Sprachbefehls erreicht ist: Wenn ja, antworte mit []. Wenn nein, führe den nächsten einzelnen Schritt aus und ende mit reobserve, damit du das Ergebnis siehst. Ein einzelner Klick beendet eine mehrschrittige Aufgabe nicht."
@@ -1517,6 +1565,31 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 			}
 			fmt.Println("[PLAN] Ziel nach Prüfung als erreicht akzeptiert (done)")
 			return nil
+		}
+		// abort_stale-Gate vor der Ausführung: Hat das Fenster während
+		// der Planung gewechselt (oder ist der Snapshot uralt), träfen
+		// fenstergebundene Schritte das falsche Fenster – auch type/
+		// hotkey/scroll, die applyClick nicht absichert. Deterministisch,
+		// ohne Modellaufruf; begrenzt neu beobachten statt abbrechen.
+		// Pläne, die das Fenster selbst wechseln (open_app/open_url
+		// zuerst), sind nicht an den Snapshot gebunden.
+		ops := make([]string, len(steps))
+		for i, st := range steps {
+			ops[i] = st.Op
+		}
+		if _, bound := decision.FirstWindowBoundOp(ops); bound {
+			if j := decision.Judge(staleGateSignals(screen, plannerSnapshotMaxAge)); j.Verdict == decision.AbortStale {
+				if staleReobserves < maxStaleReobserves {
+					staleReobserves++
+					fmt.Printf("[PLAN] abort_stale (%s): %s Ich beobachte neu (%d/%d).\n",
+						j.Reason, j.Message, staleReobserves, maxStaleReobserves)
+					staleNote = "Der Bildschirm hat sich während der Planung verändert (" + j.Reason +
+						"), der vorige Plan wurde nicht ausgeführt. Plane nur auf Grundlage des aktuellen Bildschirms neu."
+					lastActionAt = time.Now()
+					continue
+				}
+				return fmt.Errorf("%w Bitte sag den Befehl noch einmal.", decision.StaleError{Judgment: j})
+			}
 		}
 		if v := guard.RecordPlan(planSignature(steps)); v != loopguard.Continue {
 			j := decision.Judge(decision.Signals{Loop: v, HasLoop: true})
@@ -1568,7 +1641,10 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 				}
 				cx, cy, rerr := e.revalidateClickTarget(ctx, screen.hwnd, el)
 				if rerr != nil {
-					fmt.Printf(" (#%d %q stale_context)\n", st.ID, el.Name)
+					// Ziel weg/gewandert mitten im Plan: ehrlich abbrechen
+					// statt neu planen – frühere Schritte dieses Plans
+					// könnten sonst doppelt laufen (z. B. type).
+					fmt.Printf(" (#%d %q abort_stale)\n", st.ID, el.Name)
 					return rerr
 				}
 				fmt.Printf(" (#%d %q -> %d,%d)\n", st.ID, el.Name, cx, cy)
@@ -1707,9 +1783,13 @@ func planSignature(steps []planner.Step) string {
 
 // revalidateClickTarget re-resolves a UIA element from an earlier snapshot
 // against a fresh snapshot right before mouse-down (Linger's stale_context
-// check, before the click instead of after). If the element moved, the new
-// center is used; if it is gone, the click is aborted instead of landing
-// on whatever now sits at the old coordinates.
+// check, before the click instead of after). If the element moved a little,
+// the new center is used; if it is gone or moved far, the Decision-Lane
+// judges abort_stale and the click is aborted instead of landing on
+// whatever now sits at the old coordinates. A failed/empty UIA query stays
+// fail-open (snapshot center): no evidence either way, and blocking every
+// click on a flaky query would be the worse false block. The age/window
+// gate before execution bounds that risk.
 func (e *Engine) revalidateClickTarget(ctx context.Context, hwnd uintptr, el win32.UIAElement) (int, int, error) {
 	cx := int(el.Bounds.Left+el.Bounds.Right) / 2
 	cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
@@ -1739,11 +1819,15 @@ func (e *Engine) revalidateClickTarget(ctx context.Context, hwnd uintptr, el win
 			bestDist, bestX, bestY = d, ccx, ccy
 		}
 	}
-	if bestDist < 0 {
-		return 0, 0, fmt.Errorf("stale_context: Element %q ist im aktuellen Bildschirm nicht mehr vorhanden — Klick abgebrochen", el.Name)
+	// Urteil über die Decision-Lane: Ziel weg oder zu weit gewandert
+	// heißt abort_stale mit deutscher Meldung, kleine Wanderung wird
+	// mit den frischen Koordinaten geklickt (kein False Block).
+	sig := decision.Signals{TargetName: el.Name, TargetGone: bestDist < 0}
+	if bestDist >= 0 {
+		sig.TargetMovedPx = int(math.Ceil(math.Sqrt(float64(bestDist))))
 	}
-	if bestDist > 400*400 {
-		return 0, 0, fmt.Errorf("stale_context: Element %q ist um mehr als 400 px gewandert — Klick abgebrochen", el.Name)
+	if j := decision.Judge(sig); j.Verdict == decision.AbortStale {
+		return 0, 0, decision.StaleError{Judgment: j}
 	}
 	return bestX, bestY, nil
 }
