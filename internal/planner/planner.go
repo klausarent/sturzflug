@@ -83,6 +83,7 @@ Rules:
 2. For "geh zu X" / "navigiere zu X" / "öffne Webseite X", emit ONLY 1 step: {"op":"open_url","url":"https://..."}. NEVER add click_target unless the user explicitly asked to click something.
 3. Always write click_target "target" in crisp English visual terms (e.g. "first blue search result link", "chat input text box", "send arrow button"). Never click Google Lens/camera icons.
 4. Only http:// or https:// URLs are allowed.
+5. CRITICAL: When the active window is a desktop app (e.g. antigravity.exe, code.exe, explorer.exe, outlook.exe, excel.exe) OR the user says "in <App>" / "innerhalb von <App>" / "hier" / "im Chat", NEVER emit open_url(google.de) for a search! Instead use open_app (if another app was named) + hotkey (["ctrl","f"] or ["ctrl","e"]) or click_target ("search button") + sleep + type.
 
 Examples:
 User: "öffne Chrome und such nach Wetter Berlin"

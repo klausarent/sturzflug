@@ -6,6 +6,8 @@ func mockKnownApp(q string) (string, bool) {
 	switch q {
 	case "chrome", "browser", "outlook", "terminal", "antigravity", "rechner":
 		return q, true
+	case "anti gravity":
+		return "antigravity", true
 	}
 	return "", false
 }
@@ -58,6 +60,13 @@ func TestRouteGermanTier0(t *testing.T) {
 		{"scroll runter", ActionScroll, ""},
 		{"neuer Tab", ActionHotkey, ""},
 		{"öffne Chrome und such nach Wetter Berlin", ActionNeedsPlan, ""},
+		// Live voice-session regressions (Antigravity in-app search, spelled-out clarification, STT fillers):
+		{"öffne n Anti Gravity.", ActionOpenApp, "antigravity"},
+		{"in Antigravity sucht nach dem News Chat.", ActionInAppSearch, "antigravity:news chat"},
+		{"such innerhalb von Anti Gravity nach Muse, m u s e", ActionInAppSearch, "antigravity:muse"},
+		{"hier such nach Muse", ActionInAppSearch, ":muse"},
+		{"jetzt such nach Muse, m u s e.", ActionOpenURL, "https://www.google.de/search?q=muse"},
+		{"sucht nach dem News Chat.", ActionOpenURL, "https://www.google.de/search?q=news+chat"},
 	}
 
 	for _, tc := range cases {
@@ -86,6 +95,11 @@ func TestRouteGermanTier0(t *testing.T) {
 		case ActionClickAt:
 			if dec.ClickButton != tc.wantSub {
 				t.Errorf("RouteGerman(%q): got button=%q, want %q", tc.in, dec.ClickButton, tc.wantSub)
+			}
+		case ActionInAppSearch:
+			got := dec.AppName + ":" + dec.SearchQuery
+			if got != tc.wantSub {
+				t.Errorf("RouteGerman(%q): got in_app=%q, want %q", tc.in, got, tc.wantSub)
 			}
 		}
 	}

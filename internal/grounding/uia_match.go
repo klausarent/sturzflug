@@ -39,8 +39,8 @@ var germanUIAlias = map[string][]string{
 	"neuer tab":         {"new tab", "neuer tab"},
 	"neuer chat":        {"new conversation", "new chat", "neuer chat", "neue unterhaltung"},
 	"neue unterhaltung": {"new conversation", "new chat", "neue unterhaltung"},
-	"suchfeld":          {"search", "suche", "suchfeld", "find"},
-	"suche":             {"search", "suche", "suchfeld"},
+	"suchfeld":          {"search", "suche", "suchfeld", "durchsuchen", "find"},
+	"suche":             {"search", "suche", "suchfeld", "durchsuchen"},
 	"adressleiste":      {"address and search bar", "address bar", "adress- und suchleiste", "adressleiste"},
 	"chatbox":           {"message input", "ask anything", "chat input", "nachricht", "prompt"},
 	"chat":              {"message input", "ask anything", "chat input", "nachricht", "prompt"},
@@ -155,4 +155,72 @@ func hasUnexpectedDangerModifier(label, query string) bool {
 		}
 	}
 	return false
+}
+
+// FindUIASearchControl locates either (1) an already-visible focusable search input (Edit/ComboBox,
+// e.g. Explorer "outputs durchsuchen") or (2) a search trigger button (e.g. Antigravity "Search Conversations"
+// or "Suche öffnen" / "global-search-trigger") in the current window's UIA snapshot.
+func FindUIASearchControl(candidates []UIACandidate, latencyMs float64) (GroundResult, bool, bool) {
+	// Pass 1: Direct focusable search input box already visible
+	for _, c := range candidates {
+		if c.IsPassword || !c.KeyboardFocusable || (c.Right-c.Left) < 20 || (c.Bottom-c.Top) < 12 {
+			continue
+		}
+		if c.ControlType != uiaTypeEdit && c.ControlType != uiaTypeComboBox {
+			continue
+		}
+		low := strings.ToLower(strings.TrimSpace(c.Name + " " + c.AutomationID))
+		if strings.Contains(low, "search") || strings.Contains(low, "such") ||
+			strings.Contains(low, "durchsuchen") || strings.Contains(low, "filter") {
+			// Skip browser address bar when searching inside an app page
+			if strings.Contains(low, "address") || strings.Contains(low, "adress") {
+				continue
+			}
+			return GroundResult{
+				ScreenX:    (c.Left + c.Right) / 2,
+				ScreenY:    (c.Top + c.Bottom) / 2,
+				Source:     "uia_search_input",
+				Confidence: 0.95,
+				LatencyMs:  latencyMs,
+				TargetHint: c.Name,
+			}, true, true
+		}
+	}
+	// Pass 2: Dedicated search trigger button (prefer "search conversations" / "global-search-trigger" / "suche öffnen")
+	bestScore := 0
+	var best UIACandidate
+	for _, c := range candidates {
+		if c.IsPassword || (c.Right-c.Left) < 12 || (c.Bottom-c.Top) < 12 {
+			continue
+		}
+		if c.ControlType != uiaTypeButton {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(c.Name))
+		aid := strings.ToLower(strings.TrimSpace(c.AutomationID))
+		score := 0
+		switch {
+		case name == "search conversations" || name == "unterhaltungen durchsuchen":
+			score = 100
+		case aid == "global-search-trigger" || name == "suche öffnen" || name == "open search":
+			score = 90
+		case name == "search" || name == "suche" || name == "suchen":
+			score = 80
+		}
+		if score > bestScore {
+			bestScore = score
+			best = c
+		}
+	}
+	if bestScore > 0 {
+		return GroundResult{
+			ScreenX:    (best.Left + best.Right) / 2,
+			ScreenY:    (best.Top + best.Bottom) / 2,
+			Source:     "uia_search_button",
+			Confidence: 0.92,
+			LatencyMs:  latencyMs,
+			TargetHint: best.Name,
+		}, false, true
+	}
+	return GroundResult{}, false, false
 }

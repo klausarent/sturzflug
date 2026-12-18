@@ -17,7 +17,7 @@ var (
 	reSwitchEngine = regexp.MustCompile(`(?i)^(?:nee|ne|nein|doch|lieber|stattdessen)[,\s]+(?:lieber\s+)?(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)(?:\s+nach\s+(.+))?$`)
 	reNotBut       = regexp.MustCompile(`(?i)^(?:nee|ne|nein)?\s*,?\s*nicht\s+.+?\s*,?\s*sondern\s+(.+)$`)
 	reCorrection   = regexp.MustCompile(`(?i)^(?:nee|ne|nein|doch|falsch|korrektur|ich\s+meinte|meinte|eher|lieber|stattdessen)\b[\s,.:;-]*(?:ich\s+meinte\s+|meinte\s+|lieber\s+|doch\s+|eigentlich\s+)?(.+)$`)
-	reSearchVerb   = regexp.MustCompile(`(?i)^such(?:e|en)?\s+`)
+	reSearchVerb   = regexp.MustCompile(`(?i)^(?:jetzt\s+|bitte\s+|mal\s+)*such(?:e|en|t)?\s+`)
 )
 
 // ParseCorrectionDE detects natural German corrections like "Nee JEV drive", "Ich meinte Outlook",
@@ -142,6 +142,17 @@ func ResolveCorrection(corr Correction, prev LastActionContext, matchKnownApp fu
 			Text:   rep,
 			Reason: "Korrektur -> Text ersetzen",
 		}, true
+
+	case ActionInAppSearch:
+		q := cleanSearchQuery(rep)
+		if q != "" {
+			return Decision{
+				Kind:        ActionInAppSearch,
+				AppName:     prev.AppName,
+				SearchQuery: q,
+				Reason:      "Korrektur -> App-Suche",
+			}, true
+		}
 
 	case ActionClickTarget:
 		return Decision{

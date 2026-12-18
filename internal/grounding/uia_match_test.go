@@ -47,3 +47,25 @@ func TestTryUIAMatchStrictSafetyAndAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestFindUIASearchControl(t *testing.T) {
+	// Antigravity exposes "Search Conversations" button + "Suche öffnen" button
+	agCands := []UIACandidate{
+		{Name: "Suche öffnen", AutomationID: "global-search-trigger", ControlType: uiaTypeButton, Left: 1351, Top: 28, Right: 1424, Bottom: 100, KeyboardFocusable: true},
+		{Name: "Search Conversations", ControlType: uiaTypeButton, Left: 337, Top: 24, Right: 399, Bottom: 86, KeyboardFocusable: true},
+	}
+	res, direct, ok := FindUIASearchControl(agCands, 60.0)
+	if !ok || direct || res.TargetHint != "Search Conversations" {
+		t.Fatalf("Antigravity search button = (%+v, direct=%v, ok=%v)", res, direct, ok)
+	}
+
+	// Explorer exposes direct Edit "outputs durchsuchen"
+	expCands := []UIACandidate{
+		{Name: "Adressleiste", AutomationID: "TextBox", ControlType: uiaTypeEdit, Left: 402, Top: 83, Right: 2356, Bottom: 147, KeyboardFocusable: true},
+		{Name: "outputs durchsuchen", AutomationID: "TextBox", ControlType: uiaTypeEdit, Left: 2372, Top: 83, Right: 3178, Bottom: 147, KeyboardFocusable: true},
+	}
+	res2, direct2, ok2 := FindUIASearchControl(expCands, 42.0)
+	if !ok2 || !direct2 || res2.TargetHint != "outputs durchsuchen" {
+		t.Fatalf("Explorer direct search input = (%+v, direct=%v, ok=%v)", res2, direct2, ok2)
+	}
+}

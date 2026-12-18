@@ -52,17 +52,29 @@ func (s *StreamClient) Events() <-chan StreamEvent {
 // Run streams PCM16 16kHz mono chunks from pcmCh to Cloudflare Nova-3 over WebSocket
 // and automatically reconnects if the connection drops, until ctx is cancelled.
 func (s *StreamClient) Run(ctx context.Context, pcmCh <-chan []byte) {
-	backoff := 400 * time.Millisecond
+	backoff := 500 * time.Millisecond
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		startedAt := time.Now()
 		err := s.runOnce(ctx, pcmCh)
 		if ctx.Err() != nil {
 			return
 		}
+		// Reset backoff if the previous connection stayed healthy.
+		if time.Since(startedAt) > 5*time.Second {
+			backoff = 500 * time.Millisecond
+		}
 		if err != nil {
-			fmt.Printf("[STREAM] Verbindung getrennt (%v) — verbinde neu...\n", err)
+			if strings.Contains(err.Error(), "429") {
+				if backoff < 2500*time.Millisecond {
+					backoff = 2500 * time.Millisecond
+				}
+				fmt.Printf("[STREAM] Cloudflare-Limit (429) — warte %.1fs vor Neuverbindung...\n", backoff.Seconds())
+			} else {
+				fmt.Printf("[STREAM] Verbindung getrennt (%v) — verbinde neu...\n", err)
+			}
 		}
 		// Flush stale audio chunks and tell the engine to discard unfinished segment buffers on reconnect.
 		drainPCM(pcmCh)
@@ -72,7 +84,7 @@ func (s *StreamClient) Run(ctx context.Context, pcmCh <-chan []byte) {
 			return
 		case <-time.After(backoff):
 		}
-		if backoff < 4*time.Second {
+		if backoff < 10*time.Second {
 			backoff *= 2
 		}
 	}

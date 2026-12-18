@@ -20,9 +20,10 @@ const (
 	ActionTypeText    ActionKind = "type_text"
 	ActionHotkey      ActionKind = "hotkey"
 	ActionScroll      ActionKind = "scroll"
-	ActionClickAt     ActionKind = "click_at"     // Direct click at current cursor ("klick hier")
-	ActionClickTarget ActionKind = "click_target" // Ground visual target via Win32/Clef-2
-	ActionNeedsPlan   ActionKind = "needs_plan"   // Complex multi-step intent -> Planner
+	ActionClickAt     ActionKind = "click_at"      // Direct click at current cursor ("klick hier")
+	ActionClickTarget ActionKind = "click_target"  // Ground visual target via Win32/Clef-2
+	ActionInAppSearch ActionKind = "in_app_search" // Search inside the active or named desktop app
+	ActionNeedsPlan   ActionKind = "needs_plan"    // Complex multi-step intent -> Planner
 )
 
 // Decision is the output of the deterministic German Tier-0 router.
@@ -63,12 +64,15 @@ var knownSites = map[string]string{
 }
 
 var (
-	reDictate    = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
-	reNoAction   = regexp.MustCompile(`(?i)^(?:was|wo|wer|wie|warum|wozu|welch[a-z]*)\b|\b(?:nicht|kein(?:e|en|er|em|es)?|niemals|auf\s+keinen\s+fall)\b`)
-	reInlineFix  = regexp.MustCompile(`(?i)^(.+?)\s*[,–—-]?\s+(?:nein|nee|ne)[,\s]+\s*(?:ich\s+meinte|meinte|lieber|stattdessen)\s+(.+)$`)
-	reSearch     = regexp.MustCompile(`(?i)^(?:such(?:e|en)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell|einfach)\s+)*(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
-	reSearchEnd  = regexp.MustCompile(`(?i)^(.+?)\s+(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)$`)
-	reSearch2    = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
+	reDictate          = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
+	reNoAction         = regexp.MustCompile(`(?i)^(?:was|wo|wer|wie|warum|wozu|welch[a-z]*)\b|\b(?:nicht|kein(?:e|en|er|em|es)?|niemals|auf\s+keinen\s+fall)\b`)
+	reInlineFix        = regexp.MustCompile(`(?i)^(.+?)\s*[,–—-]?\s+(?:nein|nee|ne)[,\s]+\s*(?:ich\s+meinte|meinte|lieber|stattdessen)\s+(.+)$`)
+	reInAppSearchFront = regexp.MustCompile(`(?i)^(?:(?:in|innerhalb\s+von)\s+(.+?)|(hier|im\s+chat|auf\s+dieser\s+seite|in\s+dieser\s+app))\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*such(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
+	reInAppSearchMid   = regexp.MustCompile(`(?i)^such(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:(?:in|innerhalb\s+von)\s+(.+?)|(hier|im\s+chat|auf\s+dieser\s+seite|in\s+dieser\s+app))\s+nach\s+(.+)$`)
+	reSearch           = regexp.MustCompile(`(?i)^(?:such(?:e|en|t)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell|einfach)\s+)*(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
+	reSearchEnd        = regexp.MustCompile(`(?i)^(.+?)\s+(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)$`)
+	reSearch2          = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:(?:bitte|mal|jetzt)\s+)*(?:nach\s+)?(.+?)\s+suchen$`)
+	reSpelledTail      = regexp.MustCompile(`(?i)^(.*?)(?:,|\s+)\s*([a-zäöü](?:\s+[a-zäöü]){2,11})$`)
 	reOpen       = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|navigier(?:e|en)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|wechsel(?:e|n)?(?:\s+(?:bitte|mal|jetzt)\s+)?(?:\s+zu)?|geh(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(.+?)(?:\s+auf)?$`)
 	reOpenAfter  = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
 	reClick      = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
@@ -99,7 +103,7 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 	if raw == "" {
 		return Decision{Kind: ActionNone, Reason: "leer"}
 	}
-	norm := stripTrailingFillers(normalizeGermanCommand(raw))
+	norm := stripTrailingFillers(stripLeadingFillers(normalizeGermanCommand(raw)))
 	if norm == "" {
 		return Decision{Kind: ActionNone, Reason: "leer"}
 	}
@@ -179,13 +183,18 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 		}
 	}
 
+	// 7b. Explicit In-App Search ("in Antigravity such nach Muse", "such innerhalb von Anti Gravity nach Muse, m u s e", "hier such nach ...")
+	if dec, ok := matchInAppSearchDE(norm, matchKnownApp); ok {
+		return dec
+	}
+
 	// 8. Direct web search ("such mal nach Jeff Drive", "such nach Jazz auf YouTube", "such auf YouTube nach ...", "google nach ...")
 	if m := reSearch.FindStringSubmatch(norm); len(m) == 3 {
 		engine := strings.ToLower(strings.TrimSpace(m[1]))
-		query := strings.TrimSpace(m[2])
+		query := cleanSearchQuery(m[2])
 		if engine == "" {
 			if em := reSearchEnd.FindStringSubmatch(query); len(em) == 3 {
-				query = strings.TrimSpace(em[1])
+				query = cleanSearchQuery(em[1])
 				engine = strings.ToLower(strings.TrimSpace(em[2]))
 			}
 		}
@@ -204,7 +213,7 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 	}
 	if m := reSearch2.FindStringSubmatch(norm); len(m) == 3 {
 		engine := strings.ToLower(strings.TrimSpace(m[1]))
-		query := strings.TrimSpace(m[2])
+		query := cleanSearchQuery(m[2])
 		if query != "" {
 			return Decision{
 				Kind:         ActionOpenURL,
@@ -448,12 +457,106 @@ func hasDestructiveHint(norm string) bool {
 
 func cleanArticle(s string) string {
 	lower := strings.ToLower(strings.TrimSpace(s))
-	for _, pref := range []string{"die ", "der ", "das ", "den ", "dem ", "ein ", "eine ", "einen ", "meine ", "meinen ", "mein "} {
+	for _, pref := range []string{"die ", "der ", "das ", "den ", "dem ", "ein ", "eine ", "einen ", "einem ", "'n ", "n ", "ne ", "nen ", "meine ", "meinen ", "mein "} {
 		if strings.HasPrefix(lower, pref) && len(s) > len(pref) {
 			return strings.TrimSpace(s[len(pref):])
 		}
 	}
 	return strings.TrimSpace(s)
+}
+
+func matchInAppSearchDE(norm string, matchKnownApp func(string) (string, bool)) (Decision, bool) {
+	resolveScope := func(appCandidate, localScope, rawQuery string) (Decision, bool) {
+		query := cleanSearchQuery(rawQuery)
+		if query == "" {
+			return Decision{}, false
+		}
+		if localScope != "" {
+			return Decision{
+				Kind:        ActionInAppSearch,
+				SearchQuery: query,
+				Reason:      "Tier-0 App-Suche (aktives Fenster)",
+			}, true
+		}
+		cleanedApp := cleanArticle(strings.TrimSpace(appCandidate))
+		// Do not hijack web search engines like "in YouTube" / "in Google" / "in Amazon".
+		switch strings.ToLower(cleanedApp) {
+		case "google", "youtube", "amazon", "wikipedia", "github":
+			return Decision{}, false
+		}
+		if matchKnownApp != nil {
+			if canonical, ok := matchKnownApp(cleanedApp); ok {
+				return Decision{
+					Kind:        ActionInAppSearch,
+					AppName:     canonical,
+					SearchQuery: query,
+					Reason:      "Tier-0 App-Suche (" + canonical + ")",
+				}, true
+			}
+		}
+		return Decision{}, false
+	}
+	if m := reInAppSearchFront.FindStringSubmatch(norm); len(m) == 4 {
+		if dec, ok := resolveScope(m[1], m[2], m[3]); ok {
+			return dec, true
+		}
+	}
+	if m := reInAppSearchMid.FindStringSubmatch(norm); len(m) == 4 {
+		if dec, ok := resolveScope(m[1], m[2], m[3]); ok {
+			return dec, true
+		}
+	}
+	return Decision{}, false
+}
+
+// cleanSearchQuery removes leading German articles and collapses spelled-out tails
+// ("Muse, m u s e" -> "muse", "News, m u s e" -> "muse").
+func cleanSearchQuery(raw string) string {
+	q := strings.TrimSpace(strings.Trim(raw, ".!?,;:\"'„“"))
+	q = collapseSpelledTail(q)
+	q = cleanArticle(q)
+	return strings.TrimSpace(q)
+}
+
+// collapseSpelledTail folds a trailing spelled-out clarification ("Muse, m u s e" or "News, m u s e")
+// into the clean spelled word instead of searching for literal spaced letters.
+func collapseSpelledTail(q string) string {
+	m := reSpelledTail.FindStringSubmatch(strings.TrimSpace(q))
+	if len(m) != 3 {
+		return q
+	}
+	prefix := strings.TrimSpace(strings.TrimRight(m[1], ",;:- "))
+	spelled := strings.ReplaceAll(strings.TrimSpace(m[2]), " ", "")
+	if len([]rune(spelled)) < 3 {
+		return q
+	}
+	if prefix == "" {
+		return spelled
+	}
+	fields := strings.Fields(prefix)
+	if len(fields) == 0 {
+		return spelled
+	}
+	// Replace the last word before the spelling clarification ("News, m u s e" -> "muse", "Muse, m u s e" -> "muse").
+	fields[len(fields)-1] = spelled
+	return strings.Join(fields, " ")
+}
+
+func stripLeadingFillers(norm string) string {
+	if strings.HasPrefix(norm, "schreib") || strings.HasPrefix(norm, "diktier") || strings.HasPrefix(norm, "gib ein") {
+		return norm
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, pref := range []string{"jetzt ", "bitte ", "mal ", "und jetzt ", "dann ", "bitte mal "} {
+			if strings.HasPrefix(norm, pref) && len(norm) > len(pref)+2 {
+				norm = strings.TrimSpace(strings.TrimPrefix(norm, pref))
+				changed = true
+			}
+		}
+	}
+	return norm
 }
 
 func normalizeGermanCommand(s string) string {

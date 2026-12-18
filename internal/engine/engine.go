@@ -520,13 +520,14 @@ func (e *Engine) consultLocalSelector(ctx context.Context, utterance string) (ro
 	isBrowser := planner.IsBrowserProcess(fg.ProcessName)
 
 	// In shadow (comparison) mode, run strictly asynchronously so it adds ZERO latency to the command path!
+	// Only log when the local selector actually produces a verified action (avoid terminal spam on X).
 	if mode == "shadow" {
 		go func(u string, browser bool) {
 			sCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 			defer cancel()
-			if res, err := e.selector.Classify(sCtx, u, browser); err == nil {
-				fmt.Printf("[VERGLEICH local-selector] %q -> raw=%s afterVeto=%s (%.0f ms, browser=%v)\n",
-					u, res.RawChoice, res.AfterVeto, res.LatencyMs, browser)
+			if res, err := e.selector.Classify(sCtx, u, browser); err == nil && res.AfterVeto != "X" {
+				fmt.Printf("[VERGLEICH local-selector] %q -> %s (%.0f ms, browser=%v)\n",
+					u, res.AfterVeto, res.LatencyMs, browser)
 			}
 		}(utterance, isBrowser)
 		return router.Decision{}, false
@@ -575,7 +576,39 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 	if prev, ok := e.getRecentContext(15 * time.Second); ok {
 		d = router.ApplySearchScope(utterance, d, prev)
 	}
+
+	// 4. Context-aware In-App Search: if the user issued an unqualified search ("such nach Muse")
+	// without naming a web engine while a desktop app (Antigravity, VS Code, Explorer, Outlook, ...) is active,
+	// search INSIDE that app instead of jumping out to Google!
+	if e.stepHook == nil && d.Kind == router.ActionOpenURL && d.SearchQuery != "" && d.SearchEngine == "" {
+		fg, _ := win32.ForegroundSnapshot()
+		if isDesktopAppForInAppSearch(fg.ProcessName, fg.Title) {
+			d = router.Decision{
+				Kind:        router.ActionInAppSearch,
+				SearchQuery: d.SearchQuery,
+				Reason:      fmt.Sprintf("Kontext-App-Suche (%s)", fg.ProcessName),
+			}
+		}
+	}
 	return d
+}
+
+// isDesktopAppForInAppSearch reports whether procName is a desktop application where an unqualified
+// "such nach ..." should search inside the app rather than opening Google in a browser.
+func isDesktopAppForInAppSearch(procName, title string) bool {
+	proc := strings.ToLower(strings.TrimSpace(procName))
+	if proc == "" || planner.IsBrowserProcess(proc) {
+		return false
+	}
+	switch proc {
+	case "windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe":
+		return false
+	case "explorer.exe":
+		// Desktop/taskbar has empty title; real Explorer folder windows have a title and search bar.
+		return strings.TrimSpace(title) != "" && !strings.EqualFold(strings.TrimSpace(title), "program manager")
+	default:
+		return true
+	}
 }
 
 func (e *Engine) runSingleStep(ctx context.Context, turnID uint64, utterance string, dec router.Decision, tStart time.Time) error {
@@ -587,7 +620,8 @@ func (e *Engine) runSingleStep(ctx context.Context, turnID uint64, utterance str
 			return err
 		}
 		if dec.Kind == router.ActionOpenApp || dec.Kind == router.ActionOpenURL ||
-			dec.Kind == router.ActionTypeText || dec.Kind == router.ActionClickTarget {
+			dec.Kind == router.ActionTypeText || dec.Kind == router.ActionClickTarget ||
+			dec.Kind == router.ActionInAppSearch {
 			e.recordActionContext(utterance, dec, 0)
 		}
 		return nil
@@ -828,9 +862,122 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 		e.recordActionContext(utterance, dec, fg.HWND)
 		return nil
 
+	case router.ActionInAppSearch:
+		return e.executeInAppSearch(ctx, ep, utterance, dec, tStart)
+
 	case router.ActionNeedsPlan:
 		return e.runPlannedTask(ctx, ep, utterance, dec.NeedsCursorHalo, tStart)
 	}
+	return nil
+}
+
+func (e *Engine) executeInAppSearch(ctx context.Context, ep uint64, utterance string, dec router.Decision, tStart time.Time) error {
+	if e.isStale(ep) || ctx.Err() != nil {
+		return nil
+	}
+	if e.dryRun.Load() {
+		appLabel := dec.AppName
+		if appLabel == "" {
+			appLabel = "aktives Fenster"
+		}
+		fmt.Printf("[DRY-RUN] App-Suche (%s): %q\n", appLabel, dec.SearchQuery)
+		e.recordActionContext(utterance, dec, 0)
+		return nil
+	}
+
+	if dec.AppName != "" {
+		if _, err := win32.OpenOrFocusApp(dec.AppName); err != nil {
+			return err
+		}
+		time.Sleep(140 * time.Millisecond)
+		if e.isStale(ep) || ctx.Err() != nil {
+			return nil
+		}
+	}
+
+	fg, _ := win32.ForegroundSnapshot()
+	if fg.HWND == 0 {
+		return fmt.Errorf("kein aktives Fenster für App-Suche %q", dec.SearchQuery)
+	}
+
+	// Query UIA once to locate a direct search input or search trigger button (and check password guard).
+	uiaSnap, uiaErr := win32.DefaultUIA().SnapshotWindow(ctx, fg.HWND, 250*time.Millisecond)
+	if v := privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
+		ProcessName:       fg.ProcessName,
+		Title:             fg.Title,
+		HasPasswordFields: fg.HasPasswordFields || (uiaErr == nil && uiaSnap.HasPassword),
+	}); v.Blocked {
+		e.overlay.SetStatus(win32.StatePrivacyPaused, "PRIVAT-PAUSE")
+		fmt.Printf("[PRIVAT-SCHUTZ] %s\n", v.Reason)
+		return fmt.Errorf("Privat-Schutz aktiv: %s", v.Reason)
+	}
+
+	usedMethod := "hotkey"
+	typed := false
+	if uiaErr == nil && len(uiaSnap.Elements) > 0 {
+		cands := make([]grounding.UIACandidate, 0, len(uiaSnap.Elements))
+		for _, el := range uiaSnap.Elements {
+			cands = append(cands, grounding.UIACandidate{
+				Name:              el.Name,
+				AutomationID:      el.AutomationID,
+				ControlType:       el.ControlType,
+				Left:              int(el.Bounds.Left),
+				Top:               int(el.Bounds.Top),
+				Right:             int(el.Bounds.Right),
+				Bottom:            int(el.Bounds.Bottom),
+				KeyboardFocusable: el.KeyboardFocusable,
+				HasKeyboardFocus:  el.HasKeyboardFocus,
+				IsPassword:        el.IsPassword,
+			})
+		}
+		if res, isDirectInput, ok := grounding.FindUIASearchControl(cands, uiaSnap.LatencyMs); ok {
+			e.overlay.FlashTargetRing(res.ScreenX, res.ScreenY, 350)
+			if err := win32.MoveAndClick(res.ScreenX, res.ScreenY, "left"); err != nil {
+				return err
+			}
+			if isDirectInput {
+				usedMethod = "UIA-Suchfeld (" + res.TargetHint + ")"
+				time.Sleep(80 * time.Millisecond)
+				_ = win32.PressHotkey([]string{"ctrl", "a"})
+				time.Sleep(30 * time.Millisecond)
+				typed = true
+			} else {
+				usedMethod = "UIA-Suchbutton (" + res.TargetHint + ")"
+				time.Sleep(160 * time.Millisecond)
+				foc, ferr := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond)
+				if ferr == nil && foc.Found && foc.IsPassword {
+					return fmt.Errorf("App-Suche abgebrochen: Fokus landete auf einem Passwortfeld")
+				}
+				if ferr == nil && foc.Found && (foc.ControlType == 50004 || foc.ControlType == 50003 || foc.ControlType == 50030) {
+					typed = true
+				}
+			}
+		}
+	}
+
+	if !typed {
+		keys := []string{"ctrl", "f"}
+		procLow := strings.ToLower(strings.TrimSpace(fg.ProcessName))
+		if procLow == "explorer.exe" || procLow == "outlook.exe" {
+			keys = []string{"ctrl", "e"}
+		}
+		usedMethod = "Hotkey " + strings.Join(keys, "+")
+		if err := win32.PressHotkey(keys); err != nil {
+			return err
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+
+	if e.isStale(ep) || ctx.Err() != nil {
+		return nil
+	}
+	if err := win32.TypeText(dec.SearchQuery, func() bool { return e.isStale(ep) || ctx.Err() != nil }); err != nil {
+		return err
+	}
+	e.recordActionContext(utterance, dec, fg.HWND)
+	e.journal.Record(fmt.Sprintf("App-Suche %q (%s)", dec.SearchQuery, usedMethod), false)
+	fmt.Printf("[AKTION] App-Suche in %s via %s: %q (gesamt %.0f ms)\n",
+		fg.ProcessName, usedMethod, dec.SearchQuery, msSince(tStart))
 	return nil
 }
 
