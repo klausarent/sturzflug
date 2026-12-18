@@ -14,21 +14,42 @@ import (
 	"github.com/klausarent/sturzflug/internal/router"
 )
 
-const localChoicePrompt = `Du ordnest einen deutschen Sprachbefehl in einem Windows-Browser oder auf dem Desktop genau einer Aktion zu. Wähle nur einen Buchstaben als JSON-String:
-A = neuer leerer Tab;
-B = vorherige Webseite (Verlauf zurück);
-C = im Verlauf vorwärts;
-D = Seite neu laden;
-E = nach unten scrollen, tiefer;
-F = nach oben scrollen, höher;
-G = Adressleiste fokussieren;
-H = Text auf dieser Seite suchen;
-I = wechsle zur App Outlook;
-J = wechsle zur App Excel;
-K = wechsle zu Chrome;
-L = geschlossenen Tab wieder öffnen;
-X = keine Aktion (verneint, Frage nach Information, unklar, mehrere oder nicht aufgeführte Aktionen).
-Höfliche Bitten sind Befehle. Bei Unsicherheit immer X.`
+// Semantic German enum labels match qwen2.5:3b token probabilities far better than opaque single letters.
+var semanticChoiceOptions = []string{
+	"neuer_tab",
+	"seite_zurück",
+	"seite_vorwärts",
+	"neu_laden",
+	"scroll_runter",
+	"scroll_hoch",
+	"adresszeile",
+	"seitensuche",
+	"tab_wiederherstellen",
+	"nichts",
+}
+
+var semanticLabelToCode = map[string]string{
+	"neuer_tab":            "A",
+	"seite_zurück":         "B",
+	"seite_vorwärts":       "C",
+	"neu_laden":            "D",
+	"scroll_runter":        "E",
+	"scroll_hoch":          "F",
+	"adresszeile":          "G",
+	"seitensuche":          "H",
+	"tab_wiederherstellen": "L",
+	"nichts":               "X",
+}
+
+const localChoicePrompt = "Wähle die passendste Aktion für eine deutsche Bitte im Browser. " +
+	"Antworte nur mit einem JSON-String aus der Liste. " +
+	"Für Verlauf bedeutet seite_zurück die vorherige Webseite und seite_vorwärts die nächste Webseite. " +
+	"Ein geschlossener Tab wird mit tab_wiederherstellen wieder geöffnet. " +
+	"Die seitensuche findet Text im aktuellen Tab. " +
+	"Die adresszeile ist für Webadressen. " +
+	"Höfliche Bitten sind Befehle. " +
+	"Bei Information, Verneinung, Unklarheit oder mehreren Aufträgen wähle nichts. " +
+	"Aktionen: neuer_tab, seite_zurück, seite_vorwärts, neu_laden, scroll_runter, scroll_hoch, adresszeile, seitensuche, tab_wiederherstellen, nichts"
 
 var (
 	reEvWords = map[string]*regexp.Regexp{
@@ -45,13 +66,18 @@ var (
 		"K": regexp.MustCompile(`\bchrome\b`),
 		"L": regexp.MustCompile(`wiederherstell|wieder her|geschlossen|zurückholen|wieder auf`),
 	}
-	reTabWord     = regexp.MustCompile(`\b(?:tab|reiter|registerkarte)\b`)
-	reLocWord     = regexp.MustCompile(`seite|browser|verlauf|webseite`)
-	reFindWord    = regexp.MustCompile(`seite|text|im (?:aktuellen )?tab|dokument`)
-	reAppSwitch   = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:öffne|oeffne|wechsel|wechsle|geh|gehe|zeig|hol|bring|starte|zurück zu|zu)(?:$|[^a-zäöüß])`)
-	reAppWord     = regexp.MustCompile(`\b(?:outlook|excel|chrome|firefox|edge|terminal|explorer|word|teams)\b`)
-	reGeneralStop = regexp.MustCompile(`^(?:was|wo|wer|wie|warum|wozu|welch[a-z]*)\b|\b(?:nicht|kein(?:e|en|er|em|es)?|niemals|auf keinen fall|fertig|hilfe|sag mir|das war)\b|erklär`)
-	reOtherTask   = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:schließ|schließ[et]|sende|send|senden|abschicken|drucke|drucken|löschen|lösche|schreib|schreibe|diktier|tippe|erklär|erkläre|lies|sag|sage|vergleiche|speicher|speichere)(?:$|[^a-zäöüß])|\bund (?:dann|danach)\b`)
+	reTabWord   = regexp.MustCompile(`\b(?:tab|reiter|registerkarte)\b`)
+	reLocWord   = regexp.MustCompile(`seite|browser|verlauf|webseite`)
+	reFindWord  = regexp.MustCompile(`seite|text|im (?:aktuellen )?tab|dokument`)
+	reAppSwitch = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:öffne|oeffne|wechsel[a-z]*|wechsle|geh|gehe|gehen|zeig|zeige|hol|hole|bring|bringe|starte|vorn|vorne|vordergrund|rüber|zurück|fenster|zu|zum)(?:$|[^a-zäöüß])`)
+	reAppWord   = regexp.MustCompile(`\b(?:outlook|excel|chrome|firefox|edge|terminal|explorer|word|teams)\b`)
+	reAppOther  = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:tab|tabs|reiter|registerkarte|such[a-zäöüß]*|klick[a-zäöüß]*|schreib[a-zäöüß]*|tipp[a-zäöüß]*|schließ[a-zäöüß]*|senden|löschen|adress[a-zäöüß]*|verlauf|seite|scroll[a-zäöüß]*)(?:$|[^a-zäöüß])`)
+	reGeneralStop = regexp.MustCompile(
+		`^(?:bitte )?(?:was|wo|wer|wie|warum|wozu|weshalb|wann|woher|welch[a-zäöüß]*|ist|sind|war|gibt|habe|hat|hast|kann ich|kann man)\b` +
+			`|(?:^|[^a-zäöüß])(?:nicht|kein(?:e[nmrs]?|en|em|er|es)?|nie|niemals|nein|abbrechen|stopp?|lass das|lass es|auf keinen fall|fertig|hilfe|sag mir|das war)(?:$|[^a-zäöüß])` +
+			`|erklär`,
+	)
+	reOtherTask = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:schließ|schließ[et]|sende|send|senden|abschicken|drucke|drucken|löschen|lösche|schreib|schreibe|diktier|tippe|erklär|erkläre|lies|sag|sage|vergleiche|speicher|speichere)(?:$|[^a-zäöüß])|\bund (?:dann|danach)\b`)
 )
 
 // SelectorResult holds the raw local Qwen enum choice, the post-veto verified choice, and latency.
@@ -63,7 +89,7 @@ type SelectorResult struct {
 	LatencyMs   float64
 }
 
-// LocalSelector runs a fast (~100 ms on RTX 5070) constrained-enum decision classifier via local Ollama
+// LocalSelector runs a fast (~70-100 ms on RTX 5070) constrained-enum decision classifier via local Ollama
 // followed by a deterministic word-evidence veto so hallucinated model guesses can NEVER trigger input.
 type LocalSelector struct {
 	ollamaURL string
@@ -86,28 +112,65 @@ func NewLocalSelector(ollamaURL, model string) *LocalSelector {
 	}
 }
 
-// Warmup loads the model into VRAM asynchronously so subsequent decisions run in ~100 ms.
+// Warmup loads the model into VRAM asynchronously without mutating shared client state.
 func (s *LocalSelector) Warmup(ctx context.Context) error {
 	wCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	warmClient := &http.Client{Timeout: 25 * time.Second}
-	old := s.client
-	s.client = warmClient
-	_, err := s.Classify(wCtx, "Öffne einen leeren Tab", true)
-	s.client = old
+	_, err := s.classifyWithClient(wCtx, warmClient, "Öffne einen leeren Tab", true)
 	return err
 }
 
-// Classify asks local Ollama for a single constrained enum choice ("A".."L" or "X"), then applies CheckEvidence.
-// isBrowserFocused restricts browser-only choices (A..H, L) to active browser windows.
+// Classify resolves unambiguous local app-switch phrasings in 0 ms and delegates remaining
+// browser/navigation requests to local Ollama with semantic German enum labels + CheckEvidence veto.
 func (s *LocalSelector) Classify(ctx context.Context, utterance string, isBrowserFocused bool) (SelectorResult, error) {
+	return s.classifyWithClient(ctx, s.client, utterance, isBrowserFocused)
+}
+
+func (s *LocalSelector) classifyWithClient(ctx context.Context, client *http.Client, utterance string, isBrowserFocused bool) (SelectorResult, error) {
 	t0 := time.Now()
+	low := strings.ToLower(strings.TrimSpace(utterance))
+
+	// Fast deterministic guard for explicit negations/questions/other-task commands (0 ms).
+	if reGeneralStop.MatchString(low) || reOtherTask.MatchString(low) {
+		return SelectorResult{
+			RawChoice:   "X",
+			AfterVeto:   "X",
+			HasDecision: false,
+			LatencyMs:   float64(time.Since(t0).Microseconds()) / 1000.0,
+		}, nil
+	}
+
+	// Fast deterministic path for unambiguous polite app-switch phrasings (0 ms, prevents model app mix-ups).
+	if apps := reAppWord.FindAllString(low, -1); len(apps) == 1 && reAppSwitch.MatchString(low) && !reAppOther.MatchString(low) {
+		var code string
+		switch apps[0] {
+		case "outlook":
+			code = "I"
+		case "excel":
+			code = "J"
+		case "chrome":
+			code = "K"
+		}
+		if code != "" {
+			verified := CheckEvidence(utterance, code, isBrowserFocused)
+			dec, hasDec := choiceToDecision(verified)
+			return SelectorResult{
+				RawChoice:   code,
+				AfterVeto:   verified,
+				Decision:    dec,
+				HasDecision: hasDec,
+				LatencyMs:   float64(time.Since(t0).Microseconds()) / 1000.0,
+			}, nil
+		}
+	}
+
 	payload := map[string]any{
 		"model":      s.model,
 		"stream":     false,
 		"keep_alive": "10m",
-		"options":    map[string]any{"temperature": 0, "num_predict": 8},
-		"format":     map[string]any{"type": "string", "enum": strings.Split("ABCDEFGHIJKLX", "")},
+		"options":    map[string]any{"temperature": 0, "num_predict": 16},
+		"format":     map[string]any{"type": "string", "enum": semanticChoiceOptions},
 		"messages": []map[string]string{
 			{"role": "system", "content": localChoicePrompt},
 			{"role": "user", "content": utterance},
@@ -119,7 +182,7 @@ func (s *LocalSelector) Classify(ctx context.Context, utterance string, isBrowse
 		return SelectorResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return SelectorResult{}, err
 	}
@@ -138,11 +201,14 @@ func (s *LocalSelector) Classify(ctx context.Context, utterance string, isBrowse
 	if err := json.Unmarshal(body, &out); err != nil || out.Error != "" {
 		return SelectorResult{}, fmt.Errorf("Ollama selector error: %v %s", err, out.Error)
 	}
-	var choice string
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out.Message.Content)), &choice); err != nil {
+	var rawLabel string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.Message.Content)), &rawLabel); err != nil {
+		rawLabel = "nichts"
+	}
+	choice, ok := semanticLabelToCode[strings.ToLower(strings.TrimSpace(rawLabel))]
+	if !ok {
 		choice = "X"
 	}
-	choice = strings.ToUpper(strings.TrimSpace(choice))
 	verified := CheckEvidence(utterance, choice, isBrowserFocused)
 	dec, hasDec := choiceToDecision(verified)
 
@@ -186,7 +252,7 @@ func CheckEvidence(utterance, choice string, isBrowserFocused bool) string {
 			return "X"
 		}
 	case "I", "J", "K":
-		if !reAppSwitch.MatchString(s) || len(reAppWord.FindAllString(s, -1)) != 1 {
+		if !reAppSwitch.MatchString(s) || len(reAppWord.FindAllString(s, -1)) != 1 || reAppOther.MatchString(s) {
 			return "X"
 		}
 	}

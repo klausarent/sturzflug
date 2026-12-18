@@ -457,6 +457,7 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 		}
 		// Production & test focus gate between a click and any following clause (e.g. "klick in die Chatbox und schreib ..."):
 		if dec.Kind == router.ActionClickTarget && i+1 < len(clauses) {
+			nextDec := e.routeWithContext(clauses[i+1])
 			if e.verifyFocusHook != nil {
 				if !e.verifyFocusHook(dec.VisualTarget) {
 					fmt.Printf("[FOKUS] Ziel %q nach Klick nicht bestätigt — Folgeschritte abgebrochen.\n", dec.VisualTarget)
@@ -472,9 +473,10 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 					fmt.Printf("[FOKUS] Fenster wechselte nach Klick auf %q — Folgetippen abgebrochen.\n", dec.VisualTarget)
 					break
 				}
-				if foc, err := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond); err != nil || !foc.Found || foc.IsPassword {
-					fmt.Printf("[FOKUS/SCHUTZ] Fokus nach Klick auf %q nicht sicher bestätigt (%v, pwd=%v) — Folgetippen abgebrochen.\n",
-						dec.VisualTarget, err, foc.IsPassword)
+				foc, err := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond)
+				if !isSafePostClickFocus(foc, err, dec.VisualTarget, nextDec.Kind) {
+					fmt.Printf("[FOKUS/SCHUTZ] Fokus nach Klick auf %q nicht sicher bestätigt (type=%d, name=%q, pwd=%v, err=%v) — Folgeschritte abgebrochen.\n",
+						dec.VisualTarget, foc.ControlType, foc.Name, foc.IsPassword, err)
 					break
 				}
 			}
@@ -485,6 +487,28 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 		}
 	}
 	e.refreshIdleHUD()
+}
+
+// isSafePostClickFocus enforces fail-closed UIA focus verification between a click and follow-up clauses.
+// When typing follows (or an edit target like "Chatbox" was clicked), focus MUST land on an editable UIA control
+// (Edit=50004, ComboBox=50003, Document=50030) and never on a MenuItem, Button, Window, Pane, or password field.
+func isSafePostClickFocus(foc win32.FocusedUIA, err error, clickedTarget string, nextKind router.ActionKind) bool {
+	if err != nil || !foc.Found || foc.IsPassword {
+		return false
+	}
+	q := strings.ToLower(strings.TrimSpace(clickedTarget))
+	requiresEditable := nextKind == router.ActionTypeText ||
+		q == "chatbox" || q == "chat" || q == "textfeld" || q == "eingabefeld" ||
+		q == "suchfeld" || q == "suche" || q == "adressleiste"
+	if requiresEditable {
+		switch foc.ControlType {
+		case 50004, 50003, 50030: // Edit, ComboBox (e.g. Antigravity Message input), Document (rich text)
+			return true
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) consultLocalSelector(ctx context.Context, utterance string) (router.Decision, bool) {

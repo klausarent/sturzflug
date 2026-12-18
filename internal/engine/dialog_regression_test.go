@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/config"
 	"github.com/klausarent/sturzflug/internal/router"
 	"github.com/klausarent/sturzflug/internal/stt"
+	"github.com/klausarent/sturzflug/internal/win32"
 )
 
 type dialogCase struct {
@@ -188,5 +190,33 @@ func TestClickFocusGateBlocksTypingOnMismatch(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestIsSafePostClickFocus(t *testing.T) {
+	cases := []struct {
+		name       string
+		foc        win32.FocusedUIA
+		err        error
+		target     string
+		nextKind   router.ActionKind
+		wantAllowed bool
+	}{
+		{"antigravity_chatbox_combobox", win32.FocusedUIA{Found: true, ControlType: 50003, Name: "Message input"}, nil, "Chatbox", router.ActionTypeText, true},
+		{"chrome_omnibox_edit", win32.FocusedUIA{Found: true, ControlType: 50004, Name: "Adress- und Suchleiste"}, nil, "Adressleiste", router.ActionTypeText, true},
+		{"richtext_document", win32.FocusedUIA{Found: true, ControlType: 50030, Name: "Prompt"}, nil, "Chatbox", router.ActionTypeText, true},
+		{"menuitem_blocks_typing", win32.FocusedUIA{Found: true, ControlType: 50011, Name: "Gemini 4 Neon Medium New"}, nil, "Chatbox", router.ActionTypeText, false},
+		{"button_blocks_typing", win32.FocusedUIA{Found: true, ControlType: 50000, Name: "Send"}, nil, "Chatbox", router.ActionTypeText, false},
+		{"window_blocks_typing", win32.FocusedUIA{Found: true, ControlType: 50032, Name: "Antigravity"}, nil, "Chatbox", router.ActionTypeText, false},
+		{"password_edit_blocked", win32.FocusedUIA{Found: true, ControlType: 50004, Name: "Passwort", IsPassword: true}, nil, "Chatbox", router.ActionTypeText, false},
+		{"not_found_blocked", win32.FocusedUIA{Found: false}, nil, "Chatbox", router.ActionTypeText, false},
+		{"uia_error_blocked", win32.FocusedUIA{Found: true, ControlType: 50004}, errors.New("timeout"), "Chatbox", router.ActionTypeText, false},
+		{"button_click_before_non_typing", win32.FocusedUIA{Found: true, ControlType: 50000, Name: "Einstellungen"}, nil, "Einstellungen", router.ActionScroll, true},
+	}
+	for _, tc := range cases {
+		got := isSafePostClickFocus(tc.foc, tc.err, tc.target, tc.nextKind)
+		if got != tc.wantAllowed {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.wantAllowed)
+		}
 	}
 }
