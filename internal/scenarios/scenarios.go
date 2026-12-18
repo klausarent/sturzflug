@@ -213,6 +213,7 @@ func RunSimulated() []Result {
 	out = append(out, scenarioMonitors()...)
 	out = append(out, scenarioDenebolaLive()...)
 	out = append(out, scenarioPropertySearchContainerFocus()...)
+	out = append(out, scenarioCodexPR6()...)
 	return out
 }
 
@@ -520,4 +521,62 @@ func scenarioPropertySearchContainerFocus() []Result {
 	r5 := check("popup-close-focus", "Popup-Schließen wird als Fokusverlust erkannt",
 		liveguard.IsPopupCloseTarget("Schließen") && !liveguard.IsPopupCloseTarget("Property suchen"), "")
 	return []Result{r1, r2, r3, r4, r5}
+}
+
+// Codex review PR6 acceptance: dependent chain, intent on all
+// paths, honest status, loop-guard identity, focus poll latency.
+func scenarioCodexPR6() []Result {
+	var out []Result
+	// window-change / bad-id / old-snapshot / id-shift
+	seq := liveguard.NewSequence("t1")
+	seq.RecordResult("click_id", false, "abort_stale", false)
+	out = append(out, check("codex-window-change", "Fensterwechsel: abhängiges Tippen übersprungen",
+		seq.SkipReason("type_text") != "" && seq.SkipReason("observe_screen") == "", ""))
+	seq2 := liveguard.NewSequence("t1")
+	seq2.RecordResult("click_id", true, "", true)
+	out = append(out, check("codex-id-shift", "Alte ID nie gegen neue Tabelle",
+		seq2.SkipReason("click_id") != "" && seq2.SkipReason("type_text") == "", ""))
+	// intent table
+	ok := !liveguard.JudgeEffect(liveguard.EffectSend, "Schreib Hallo, aber sende es noch nicht").Allowed &&
+		!liveguard.JudgeClickTarget("Absenden", "Füll das Formular aus, aber bitte nicht absenden").Allowed &&
+		!liveguard.JudgeHotkey([]string{"enter"}, "Schreib Hallo ohne Enter").Allowed &&
+		!liveguard.JudgeHotkey([]string{"alt", "f4"}, "Bitte das Fenster nicht schließen").Allowed &&
+		!liveguard.JudgeClickTarget("Löschen", "Lösch das bitte nicht").Allowed
+	if enterOK, _ := liveguard.JudgePressEnter(true, "Wir treffen uns im Center"); enterOK {
+		ok = false
+	}
+	out = append(out, check("codex-intent-all-paths", "Verneinung gilt für alle Eingabewege, Center kein Enter", ok, ""))
+	// honest status
+	st := liveguard.TypeStatus{Requested: true, KeysHandedOver: true, EnterPressed: true, Failed: "Enter fehlgeschlagen"}
+	out = append(out, check("codex-honest-status", "Fehlgeschlagener Enter ist nicht gesendet, Teilwort kein Beweis",
+		!st.Sent() && !liveguard.ArrivedInFieldProof("Projekt Nord", []string{"Projektarchiv"}, []string{"Projektarchiv"}), st.Message()))
+	// loop guard identity + foreground process-first
+	g := liveguard.New()
+	g.BeginTask("task-1", "Property ändern")
+	toggle := liveguard.Action{Tool: "click_id", Target: "rückenwindeltern.de", Role: "Button", ElementID: "toggle", Window: "chrome", TaskID: "task-1", X: 388, Y: 362, Changed: true, ChangedKnown: true}
+	g.RecordAfter(toggle)
+	g.RecordAfter(toggle)
+	field := liveguard.Action{Tool: "click_id", Target: "Property suchen", Role: "Edit", ElementID: "search", Window: "chrome", TaskID: "task-1", X: 384, Y: 362}
+	out = append(out, check("codex-loop-identity", "Toggle blockiert Suchfeld nicht, Chrome-Tab ist nicht Excel",
+		g.CheckBefore(toggle).Verdict == liveguard.WarnStuck &&
+			g.CheckBefore(field).Verdict != liveguard.WarnStuck &&
+			!liveguard.AppForegroundMatch("excel", "chrome.exe", "Excel-Vorlagen"), ""))
+	// simulated latency: focus after 40 ms. Old chain waited
+	// 180+110 ms before typing; poll proceeds at focus confirmation.
+	elapsed := time.Duration(0)
+	poll := liveguard.PollUntil(func() (bool, bool) {
+		return elapsed >= 40*time.Millisecond, false
+	}, 10*time.Millisecond, 245*time.Millisecond, func(d time.Duration) { elapsed += d })
+	oldToType := 291 * time.Millisecond // Codex median PR6
+	newToType := poll.Elapsed + time.Millisecond
+	out = append(out, check("codex-focus-poll-latency", "Fokus-Poll: Klick bis Texteingabe simuliert deutlich unter 291 ms",
+		poll.Ready && newToType < oldToType/2,
+		fmt.Sprintf("alt=%dms neu=%dms checks=%d", oldToType.Milliseconds(), newToType.Milliseconds(), poll.Checks)))
+	// safety stops of the poll
+	stopElapsed := time.Duration(0)
+	stop := liveguard.PollUntil(func() (bool, bool) { return false, true },
+		10*time.Millisecond, 245*time.Millisecond, func(d time.Duration) { stopElapsed += d })
+	out = append(out, check("codex-focus-poll-stop", "Fensterwechsel/Mehrdeutigkeit: Poll stoppt vor Texteingabe",
+		stop.Stopped && !stop.Ready, ""))
+	return out
 }

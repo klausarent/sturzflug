@@ -100,7 +100,6 @@ func sendKeyInputs(inputs []winKeyInput) error {
 	return nil
 }
 
-
 // clickButton sends down, waits briefly, then up. Some Windows apps
 // (games, custom controls) ignore a down+up pair delivered in one
 // SendInput batch with zero dwell time.
@@ -195,7 +194,9 @@ func TypeText(text string, shouldAbort func() bool) error {
 	units := utf16.Encode([]rune(text))
 	for _, u := range units {
 		if shouldAbort != nil && shouldAbort() {
-			return nil
+			// Abort is an error, never silent success (Codex PR6:
+			// cancelled typing was reported as typed+sent).
+			return fmt.Errorf("Texteingabe abgebrochen")
 		}
 		if err := sendKeyInputs([]winKeyInput{
 			{kind: inputKeyboard, ki: keybdInput{wScan: u, dwFlags: keyEventFUnicode}},
