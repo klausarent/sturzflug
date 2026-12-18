@@ -220,3 +220,18 @@ func TestIsSafePostClickFocus(t *testing.T) {
 		}
 	}
 }
+
+func TestIsUnexpectedDestructiveElement(t *testing.T) {
+	if !isUnexpectedDestructiveElement("Archive conversation", "such nach Muse") {
+		t.Error("Archive conversation must be blocked when user only asked to search")
+	}
+	if !isUnexpectedDestructiveElement("Delete Account", "geh in die Einstellungen") {
+		t.Error("Delete Account must be blocked when user did not ask to delete")
+	}
+	if isUnexpectedDestructiveElement("Archive conversation", "archiviere diese Unterhaltung") {
+		t.Error("Archive conversation should be allowed when user explicitly asked to archive")
+	}
+	if isUnexpectedDestructiveElement("Search Conversations", "such nach Muse") {
+		t.Error("Search Conversations is non-destructive and must be allowed")
+	}
+}

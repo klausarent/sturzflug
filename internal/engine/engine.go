@@ -577,16 +577,35 @@ func (e *Engine) routeWithContext(utterance string) router.Decision {
 		d = router.ApplySearchScope(utterance, d, prev)
 	}
 
-	// 4. Context-aware In-App Search: if the user issued an unqualified search ("such nach Muse")
-	// without naming a web engine while a desktop app (Antigravity, VS Code, Explorer, Outlook, ...) is active,
-	// search INSIDE that app instead of jumping out to Google!
-	if e.stepHook == nil && d.Kind == router.ActionOpenURL && d.SearchQuery != "" && d.SearchEngine == "" {
-		fg, _ := win32.ForegroundSnapshot()
-		if isDesktopAppForInAppSearch(fg.ProcessName, fg.Title) {
+	// 4. Context-aware Desktop-App routing: when an explicit In-App Search or an unqualified search
+	// happens inside a desktop app (Antigravity, VS Code, Explorer, Outlook, ...), hand it to the
+	// Screen-Aware UIA-DOM Planner so it can directly click visible items (e.g. chats/files/buttons)
+	// or use the app's real search box instead of blindly opening Google!
+	// Falls back to deterministic ActionInAppSearch only when planner is disabled ("off").
+	if e.stepHook == nil {
+		plannerEnabled := strings.ToLower(strings.TrimSpace(e.cfg.PlannerMode)) != "off"
+		if d.Kind == router.ActionInAppSearch && plannerEnabled {
 			d = router.Decision{
-				Kind:        router.ActionInAppSearch,
-				SearchQuery: d.SearchQuery,
-				Reason:      fmt.Sprintf("Kontext-App-Suche (%s)", fg.ProcessName),
+				Kind:   router.ActionNeedsPlan,
+				Text:   utterance,
+				Reason: "Screen-Aware Planer (App-Kontext)",
+			}
+		} else if d.Kind == router.ActionOpenURL && d.SearchQuery != "" && d.SearchEngine == "" {
+			fg, _ := win32.ForegroundSnapshot()
+			if isDesktopAppForInAppSearch(fg.ProcessName, fg.Title) {
+				if plannerEnabled {
+					d = router.Decision{
+						Kind:   router.ActionNeedsPlan,
+						Text:   utterance,
+						Reason: fmt.Sprintf("Screen-Aware Planer (%s)", fg.ProcessName),
+					}
+				} else {
+					d = router.Decision{
+						Kind:        router.ActionInAppSearch,
+						SearchQuery: d.SearchQuery,
+						Reason:      fmt.Sprintf("Kontext-App-Suche (%s)", fg.ProcessName),
+					}
+				}
 			}
 		}
 	}
@@ -1134,88 +1153,363 @@ func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr
 	return nil
 }
 
-func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string, cursorHalo bool, tStart time.Time) error {
-	e.overlay.SetStatus(win32.StateWorking, "PLANE")
+type plannerScreenState struct {
+	hwnd      uintptr
+	procName  string
+	screenCtx string
+	idMap     map[int]win32.UIAElement
+}
+
+func uiaTypeLabel(ct int32) string {
+	switch ct {
+	case 50000:
+		return "Button"
+	case 50003:
+		return "ComboBox"
+	case 50004:
+		return "Edit"
+	case 50005:
+		return "Link"
+	case 50011:
+		return "MenuItem"
+	case 50019:
+		return "Tab"
+	case 50030:
+		return "Document"
+	default:
+		return "Control"
+	}
+}
+
+func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenState {
 	fg, _ := win32.ForegroundSnapshot()
-	activeTitle := strings.TrimSpace(fg.ProcessName + " - " + fg.Title)
-	if privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
+	activeTitle := strings.TrimSpace(fg.ProcessName + " — " + fg.Title)
+
+	// If active window is blocked (or has UIA password fields), exclude its own process name from openWins too.
+	activeBlocked := privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
 		ProcessName:       fg.ProcessName,
 		Title:             fg.Title,
 		HasPasswordFields: fg.HasPasswordFields,
-	}).Blocked {
-		activeTitle = "[geschütztes Fenster]"
+	}).Blocked
+	var uiaSnap win32.UIASnapshot
+	var uiaErr error
+	if !activeBlocked && fg.HWND != 0 {
+		uiaSnap, uiaErr = win32.DefaultUIA().SnapshotWindow(ctx, fg.HWND, 260*time.Millisecond)
+		if uiaErr == nil && privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
+			ProcessName:       fg.ProcessName,
+			Title:             fg.Title,
+			HasPasswordFields: fg.HasPasswordFields || uiaSnap.HasPassword,
+		}).Blocked {
+			activeBlocked = true
+		}
 	}
 
-	// Bounded interaction budget so stale plans never execute late.
-	pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
-	steps, provider, err := e.planner.Plan(pCtx, utterance, activeTitle, e.recentTurnsPrompt())
-	pCancel()
-	if err != nil {
-		return fmt.Errorf("Planung fehlgeschlagen (%s): %w", provider, err)
+	// Collect ONLY non-sensitive process names of open background windows (never leak private titles or blocked active app).
+	var openWins []string
+	seenProc := map[string]bool{}
+	for _, w := range win32.OpenWindowSummaries() {
+		if activeBlocked && w.HWND == fg.HWND {
+			continue
+		}
+		if privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
+			ProcessName: w.ProcessName,
+			Title:       w.Title,
+		}).Blocked {
+			continue
+		}
+		proc := strings.ToLower(strings.TrimSpace(w.ProcessName))
+		if proc != "" && !seenProc[proc] {
+			seenProc[proc] = true
+			openWins = append(openWins, proc)
+		}
 	}
-	if len(steps) == 0 {
-		fmt.Printf("[PLAN] Keine eindeutige Aktion für %q (%s)\n", utterance, provider)
-		return nil
-	}
-	fmt.Printf("[PLAN] %d Schritt(e) via %s\n", len(steps), provider)
 
+	if activeBlocked {
+		return plannerScreenState{
+			hwnd:      fg.HWND,
+			procName:  fg.ProcessName,
+			screenCtx: planner.FormatScreenContext("[geschütztes Fenster]", "", openWins, nil),
+			idMap:     map[int]win32.UIAElement{},
+		}
+	}
+
+	focusedDesc := ""
+	if foc, ferr := win32.DefaultUIA().FocusedElement(ctx, 80*time.Millisecond); ferr == nil && foc.Found && !foc.IsPassword {
+		// Verify foreground HWND didn't change before trusting FocusedElement for this window.
+		if curFg, _ := win32.ForegroundSnapshot(); curFg.HWND == fg.HWND {
+			focusedDesc = fmt.Sprintf("%s %q", uiaTypeLabel(foc.ControlType), strings.TrimSpace(foc.Name))
+		}
+	}
+
+	idMap := make(map[int]win32.UIAElement)
+	var elems []planner.ScreenElement
+	if uiaErr == nil && len(uiaSnap.Elements) > 0 {
+		nextID := 1
+		seenLabel := map[string]int{}
+		for _, el := range uiaSnap.Elements {
+			if nextID > 128 {
+				break
+			}
+			if el.IsPassword {
+				continue
+			}
+			w := int(el.Bounds.Right - el.Bounds.Left)
+			h := int(el.Bounds.Bottom - el.Bounds.Top)
+			if w < 8 || h < 8 {
+				continue
+			}
+			name := strings.TrimSpace(el.Name)
+			aid := strings.TrimSpace(el.AutomationID)
+			if name == "" && aid == "" {
+				continue
+			}
+			// Deduplicate repetitive identical row-action buttons (e.g. 15x "Archive conversation")
+			// so key toolbar/search/input elements later in the UIA tree are never clipped.
+			if el.ControlType == 50000 && name != "" {
+				key := strings.ToLower(name)
+				seenLabel[key]++
+				if seenLabel[key] > 2 {
+					continue
+				}
+			}
+			cx := int(el.Bounds.Left+el.Bounds.Right) / 2
+			cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
+			idMap[nextID] = el
+			elems = append(elems, planner.ScreenElement{
+				ID:           nextID,
+				Kind:         uiaTypeLabel(el.ControlType),
+				Name:         name,
+				AutomationID: aid,
+				CenterX:      cx,
+				CenterY:      cy,
+				Focused:      el.HasKeyboardFocus,
+			})
+			nextID++
+		}
+	}
+
+	return plannerScreenState{
+		hwnd:      fg.HWND,
+		procName:  fg.ProcessName,
+		screenCtx: planner.FormatScreenContext(activeTitle, focusedDesc, openWins, elems),
+		idMap:     idMap,
+	}
+}
+
+func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string, cursorHalo bool, tStart time.Time) error {
+	e.overlay.SetStatus(win32.StateWorking, "PLANE")
 	e.hooks.SetPlanActive(true)
 	defer e.hooks.SetPlanActive(false)
 
-	for i, st := range steps {
+	var executedSummary []string
+	for pass := 0; pass < 2; pass++ {
 		if e.isStale(ep) || ctx.Err() != nil {
 			fmt.Println("[PLAN] Durch Benutzer/Barge-In abgebrochen.")
 			return nil
 		}
-		fmt.Printf("  [%d/%d] %s\n", i+1, len(steps), st.Op)
-		switch st.Op {
-		case "open_app":
-			if !e.dryRun.Load() {
-				if _, err := win32.OpenOrFocusApp(st.App); err != nil {
+
+		screen := e.capturePlannerScreenContext(ctx)
+		recent := e.recentTurnsPrompt()
+		if pass > 0 && len(executedSummary) > 0 {
+			note := "Bereits ausgeführter Schritt: " + strings.Join(executedSummary, ", ") +
+				". Du siehst jetzt den aktualisierten Bildschirm — führe nur noch den fehlenden Rest aus (kein erneutes open_app/reobserve)."
+			if recent != "" {
+				recent += "\n" + note
+			} else {
+				recent = note
+			}
+		}
+
+		// Bounded interaction budget so stale plans never execute late.
+		pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
+		steps, provider, err := e.planner.PlanWithScreen(pCtx, utterance, screen.screenCtx, recent)
+		pCancel()
+		if err != nil {
+			if pass == 0 {
+				if fb := router.RouteGerman(utterance, win32.MatchKnownApp); fb.Kind == router.ActionInAppSearch {
+					fmt.Printf("[PLAN-FALLBACK] Planer nicht erreichbar (%v) -> nutze lokale App-Suche\n", err)
+					return e.executeInAppSearch(ctx, ep, utterance, fb, tStart)
+				}
+			}
+			return fmt.Errorf("Planung fehlgeschlagen (%s): %w", provider, err)
+		}
+		if len(steps) == 0 {
+			if pass == 0 {
+				fmt.Printf("[PLAN] Keine eindeutige Aktion für %q (%s)\n", utterance, provider)
+			}
+			return nil
+		}
+		fmt.Printf("[PLAN] %d Schritt(e) via %s (UIA: %d Elemente)\n", len(steps), provider, len(screen.idMap))
+
+		wantReobserve := false
+		clickedBeforeType := false
+		lastClickedLabel := ""
+		for i, st := range steps {
+			if e.isStale(ep) || ctx.Err() != nil {
+				fmt.Println("[PLAN] Durch Benutzer/Barge-In abgebrochen.")
+				return nil
+			}
+			fmt.Printf("  [%d/%d] %s", i+1, len(steps), st.Op)
+			switch st.Op {
+			case "open_app":
+				fmt.Printf(" (%s)\n", st.App)
+				if !e.dryRun.Load() {
+					if _, err := win32.OpenOrFocusApp(st.App); err != nil {
+						return err
+					}
+				}
+				clickedBeforeType = false
+				executedSummary = append(executedSummary, "open_app("+st.App+")")
+				e.recordActionContext(utterance, router.Decision{Kind: router.ActionOpenApp, AppName: st.App, Reason: "Plan open_app"}, 0)
+
+			case "open_url":
+				fmt.Printf(" (%s)\n", st.URL)
+				if !e.dryRun.Load() {
+					if err := win32.OpenSafeURL(st.URL); err != nil {
+						return err
+					}
+				}
+				clickedBeforeType = false
+				executedSummary = append(executedSummary, "open_url("+st.URL+")")
+				e.recordActionContext(utterance, router.Decision{Kind: router.ActionOpenURL, URL: st.URL, Reason: "Plan open_url"}, 0)
+
+			case "click_id":
+				el, ok := screen.idMap[st.ID]
+				if !ok {
+					fmt.Printf(" (#%d ungültig)\n", st.ID)
+					return fmt.Errorf("Planer nannte unbekannte UIA-ID #%d", st.ID)
+				}
+				if isUnexpectedDestructiveElement(el.Name, utterance) {
+					fmt.Printf(" (#%d %q blockiert — destruktiv)\n", st.ID, el.Name)
+					return fmt.Errorf("Sicherheitsstopp: Element #%d (%q) wirkt destruktiv und wurde nicht explizit angefordert", st.ID, el.Name)
+				}
+				cx := int(el.Bounds.Left+el.Bounds.Right) / 2
+				cy := int(el.Bounds.Top+el.Bounds.Bottom) / 2
+				fmt.Printf(" (#%d %q -> %d,%d)\n", st.ID, el.Name, cx, cy)
+				res := grounding.GroundResult{
+					ScreenX:    cx,
+					ScreenY:    cy,
+					Source:     fmt.Sprintf("uia_plan[#%d]", st.ID),
+					Confidence: 0.96,
+					TargetHint: el.Name,
+				}
+				if err := e.applyClick(ctx, ep, screen.hwnd, res, st.Button, nil, 0, 0, tStart); err != nil {
 					return err
 				}
-			}
-			e.recordActionContext(utterance, router.Decision{Kind: router.ActionOpenApp, AppName: st.App, Reason: "Plan open_app"}, 0)
-		case "open_url":
-			if !e.dryRun.Load() {
-				if err := win32.OpenSafeURL(st.URL); err != nil {
+				clickedBeforeType = true
+				lastClickedLabel = el.Name
+				executedSummary = append(executedSummary, fmt.Sprintf("click_id(#%d %q)", st.ID, el.Name))
+
+			case "click_target":
+				fmt.Printf(" (%q)\n", st.Target)
+				if err := e.groundAndClick(ctx, ep, st.Target, st.Button, cursorHalo, tStart); err != nil {
 					return err
 				}
-			}
-			e.recordActionContext(utterance, router.Decision{Kind: router.ActionOpenURL, URL: st.URL, Reason: "Plan open_url"}, 0)
-		case "click_target":
-			if err := e.groundAndClick(ctx, ep, st.Target, st.Button, cursorHalo, tStart); err != nil {
-				return err
-			}
-		case "type":
-			if !e.dryRun.Load() {
-				if err := win32.TypeText(st.Text, func() bool { return e.isStale(ep) || ctx.Err() != nil }); err != nil {
-					return err
+				clickedBeforeType = true
+				lastClickedLabel = st.Target
+				executedSummary = append(executedSummary, "click_target("+st.Target+")")
+
+			case "type":
+				fmt.Printf(" (%q)\n", st.Text)
+				if !e.dryRun.Load() {
+					// Always verify UIA focus before typing: NEVER type into a password field, and after a click
+					// verify focus landed on an editable control (with one brief settle retry).
+					foc, ferr := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond)
+					if ferr == nil && foc.Found && foc.IsPassword {
+						return fmt.Errorf("Sicherheitsstopp: Fokus liegt auf einem Passwortfeld — Tippen abgebrochen")
+					}
+					if clickedBeforeType && !isSafePostClickFocus(foc, ferr, lastClickedLabel, router.ActionTypeText) {
+						time.Sleep(110 * time.Millisecond)
+						foc, ferr = win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond)
+						if !isSafePostClickFocus(foc, ferr, lastClickedLabel, router.ActionTypeText) {
+							return fmt.Errorf("Fokus nach Klick auf %q ist kein Eingabefeld (type=%d, pwd=%v) — Tippen abgebrochen",
+								lastClickedLabel, foc.ControlType, foc.IsPassword)
+						}
+					}
+					clickedBeforeType = false
+					if err := win32.TypeText(st.Text, func() bool { return e.isStale(ep) || ctx.Err() != nil }); err != nil {
+						return err
+					}
 				}
-			}
-		case "hotkey":
-			if !e.dryRun.Load() {
-				if err := win32.PressHotkey(st.Keys); err != nil {
-					return err
+				executedSummary = append(executedSummary, "type")
+
+			case "hotkey":
+				fmt.Printf(" (%v)\n", st.Keys)
+				if !e.dryRun.Load() {
+					if err := win32.PressHotkey(st.Keys); err != nil {
+						return err
+					}
 				}
-			}
-		case "scroll":
-			if !e.dryRun.Load() {
-				if err := win32.ScrollWheel(st.Notches); err != nil {
-					return err
+				executedSummary = append(executedSummary, "hotkey("+strings.Join(st.Keys, "+")+")")
+
+			case "scroll":
+				fmt.Printf(" (%d)\n", st.Notches)
+				if !e.dryRun.Load() {
+					if err := win32.ScrollWheel(st.Notches); err != nil {
+						return err
+					}
 				}
-			}
-		case "sleep":
-			deadline := time.Now().Add(time.Duration(st.Ms) * time.Millisecond)
-			for time.Now().Before(deadline) {
-				if e.isStale(ep) || ctx.Err() != nil {
-					return nil
+
+			case "sleep":
+				fmt.Printf(" (%d ms)\n", st.Ms)
+				deadline := time.Now().Add(time.Duration(st.Ms) * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if e.isStale(ep) || ctx.Err() != nil {
+						return nil
+					}
+					time.Sleep(35 * time.Millisecond)
 				}
-				time.Sleep(35 * time.Millisecond)
+
+			case "reobserve":
+				fmt.Println(" (aktualisiere Bildschirmkontext)")
+				if pass == 0 {
+					wantReobserve = true
+				}
+			default:
+				fmt.Println()
 			}
+		}
+
+		if !wantReobserve {
+			return nil
+		}
+		// Bounded cancellable readiness poll: wait up to 1.1s for a newly focused window to actually switch before re-snapshotting UIA.
+		waitUntil := time.Now().Add(1100 * time.Millisecond)
+		switched := false
+		for time.Now().Before(waitUntil) {
+			if e.isStale(ep) || ctx.Err() != nil {
+				return nil
+			}
+			time.Sleep(90 * time.Millisecond)
+			if curFg, _ := win32.ForegroundSnapshot(); curFg.HWND != 0 && curFg.HWND != screen.hwnd {
+				switched = true
+				time.Sleep(120 * time.Millisecond) // allow Electron/Win32 UIA tree to settle
+				break
+			}
+		}
+		if !switched {
+			time.Sleep(120 * time.Millisecond)
 		}
 	}
 	return nil
+}
+
+// isUnexpectedDestructiveElement blocks planner click_id steps that land on destructive UI controls
+// (e.g. "Delete", "Archive conversation", "Buy now") unless the user explicitly requested that action.
+func isUnexpectedDestructiveElement(label, utterance string) bool {
+	l := strings.ToLower(strings.TrimSpace(label))
+	u := strings.ToLower(strings.TrimSpace(utterance))
+	pairs := [][2]string{
+		{"delete", "lösch"}, {"löschen", "lösch"}, {"remove", "entfern"}, {"entfernen", "entfern"},
+		{"archive", "archiv"}, {"archivieren", "archiv"}, {"buy", "kauf"}, {"kaufen", "kauf"},
+		{"bestellen", "bestell"}, {"überweisen", "überweis"}, {"format", "format"},
+	}
+	for _, p := range pairs {
+		if strings.Contains(l, p[0]) && !strings.Contains(u, p[0]) && !strings.Contains(u, p[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 // TestShot captures the active monitor, runs 3-tier Hybrid Grounding (Win32 -> UIA -> Clef-2), and writes a proof PNG.

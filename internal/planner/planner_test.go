@@ -63,3 +63,45 @@ func TestExtractCFResponseTextArrayAndString(t *testing.T) {
 		t.Fatalf("unexpected steps from string response: %+v, err=%v", steps2, err)
 	}
 }
+
+func TestParseClickIDAndReobserve(t *testing.T) {
+	// Valid click_id + type
+	raw := `[{"op":"click_id","id":14},{"op":"sleep","ms":120},{"op":"type","text":"Muse"}]`
+	steps, err := ParseAndValidatePlan(raw)
+	if err != nil || len(steps) != 3 || steps[0].Op != "click_id" || steps[0].ID != 14 || steps[0].Button != "left" {
+		t.Fatalf("click_id parse failed: %+v, err=%v", steps, err)
+	}
+
+	// Valid open_app + reobserve (as last step)
+	raw2 := `[{"op":"open_app","app":"antigravity"},{"op":"reobserve"}]`
+	steps2, err := ParseAndValidatePlan(raw2)
+	if err != nil || len(steps2) != 2 || steps2[1].Op != "reobserve" {
+		t.Fatalf("reobserve parse failed: %+v, err=%v", steps2, err)
+	}
+
+	// Invalid: reobserve NOT last step must fail atomically
+	badReobs := `[{"op":"reobserve"},{"op":"click_id","id":1}]`
+	if _, err := ParseAndValidatePlan(badReobs); err == nil {
+		t.Fatal("expected rejection when reobserve is not the final step")
+	}
+
+	// Invalid: out-of-range click_id
+	badID := `[{"op":"click_id","id":0}]`
+	if _, err := ParseAndValidatePlan(badID); err == nil {
+		t.Fatal("expected rejection for click_id=0")
+	}
+	badHighID := `[{"op":"click_id","id":129}]`
+	if _, err := ParseAndValidatePlan(badHighID); err == nil {
+		t.Fatal("expected rejection for click_id=129 (> 128 cap)")
+	}
+
+	// Invalid: stale click_id after open_app/open_url/scroll without reobserve
+	staleAfterApp := `[{"op":"open_app","app":"antigravity"},{"op":"click_id","id":4}]`
+	if _, err := ParseAndValidatePlan(staleAfterApp); err == nil {
+		t.Fatal("expected rejection for click_id after open_app without reobserve")
+	}
+	staleAfterScroll := `[{"op":"scroll","notches":-5},{"op":"click_id","id":4}]`
+	if _, err := ParseAndValidatePlan(staleAfterScroll); err == nil {
+		t.Fatal("expected rejection for click_id after scroll without reobserve")
+	}
+}

@@ -228,6 +228,31 @@ func OpenSafeURL(rawURL string) error {
 	return nil
 }
 
+// TopWindowSummary describes a visible top-level desktop window for planner context.
+type TopWindowSummary struct {
+	HWND        uintptr
+	ProcessName string
+	Title       string
+}
+
+// OpenWindowSummaries returns visible top-level windows (excluding empty/shell desktop entries).
+func OpenWindowSummaries() []TopWindowSummary {
+	raw := listVisibleTopWindows()
+	out := make([]TopWindowSummary, 0, len(raw))
+	for _, w := range raw {
+		t := strings.TrimSpace(w.Title)
+		if t == "" || strings.EqualFold(t, "Program Manager") {
+			continue
+		}
+		out = append(out, TopWindowSummary{
+			HWND:        w.HWND,
+			ProcessName: w.ProcessName,
+			Title:       t,
+		})
+	}
+	return out
+}
+
 type topWindowInfo struct {
 	HWND        uintptr
 	PID         uint32
