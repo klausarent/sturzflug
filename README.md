@@ -1,8 +1,8 @@
 # Sturzflug
 
-Sprachsteuerung für Windows 11 auf Deutsch als einzelne Go-Datei (`sturzflug.exe`, `7,6 MB`, `CGO_ENABLED=0`). Kein Python, kein CUDA, keine 3-GB-Modelle auf der Platte.
+Sprachsteuerung für Windows 11 auf Deutsch als einzelne Go-Datei (`sturzflug.exe`, `~7,8 MB`, `CGO_ENABLED=0`). Kein Python, kein CUDA, keine 3-GB-Modelle auf der Platte.
 
-Sag **„Luno, öffne Chrome“** oder zuerst **„Luno“** und dann deinen Befehl (optional geht weiterhin `F9` gedrückt halten). Einfache Befehle wie App-Wechsel, Webseiten, Suche, Scrollen, Diktat und *„rückgängig“* laufen in unter `5 ms` lokal ab. Visuelle Klickziele löst Sturzflug über Win32-Controls oder ein zweistufiges Koordinatenraster mit Cloudflare `@cf/cloudflare/clef-2` auf. Das greift auch in Electron- und Dark-Mode-Apps ohne Windows-UIA-Baum.
+Sag **„Luno, öffne Chrome“** oder zuerst **„Luno“** und dann deinen Befehl (optional geht weiterhin `F9` gedrückt halten). Einfache Befehle wie App-Wechsel, Webseiten, Suche, Scrollen, Diktat und *„rückgängig“* laufen in unter `5 ms` lokal ab. Visuelle Klickziele löst Sturzflug dreistufig auf: zuerst lokal per Win32 (`< 1 ms`) und Windows UI-Automation (`58–70 ms`, offline), erst bei mehrdeutigen oder unbeschrifteten Zielen per zweistufigem Koordinatenraster über Cloudflare `@cf/cloudflare/clef-2`.
 
 > English version: [README.en.md](README.en.md)
 
@@ -11,8 +11,8 @@ Sag **„Luno, öffne Chrome“** oder zuerst **„Luno“** und dann deinen Bef
 - **Eine Datei, sofort startklar:** Herunterladen, entpacken, einmal `sturzflug setup` ausführen, fertig. Läuft auch auf Notebooks ohne dedizierte Grafikkarte.
 - **Ein einziger API-Token reicht:** Über Cloudflare Workers AI laufen deutsche Spracherkennung (`@cf/deepgram/nova-3`, Fallback `@cf/openai/whisper-large-v3-turbo`), visuelles Grounding (`@cf/cloudflare/clef-2`) und der Cloud-Planer (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) mit demselben Token. Wer lokal ein Ollama-Modell (`qwen2.5:3b`) oder einen OpenAI-kompatiblen Whisper-Server betreibt, kann beides direkt einbinden.
 - **Deutsch von Grund auf:** Gesprochene Domains (*„geh auf heise punkt de“*), Direktsuchen (*„such auf YouTube nach …“*), Umlaut-sicheres Tippen (`ä, ö, ü, ß`), Ortsbezüge am Mauszeiger (*„klick hier“*, *„dort drüben“*, *„das da“*) und *„rückgängig“* mit Aktionsprotokoll.
-- **Zweistufiges `Clef-2`-Raster für Electron-Apps:** Wo klassische Windows-Accessibility-Bäume leer bleiben (etwa in VS Code, Antigravity oder Browser-Canvas-Oberflächen), legt Sturzflug zuerst ein `8×5`-Grobraster über den Screenshot und zoomt danach mit einem `5×5`-Feinraster auf den Original-Ausschnitt.
-- **Privat-Schutz ab Werk:** Sobald ein Passwortmanager (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`), Windows-Sicherheit, ein Inkognito-Fenster oder ein Win32-Passwortfeld (`ES_PASSWORD`) im Vordergrund steht, blockiert Sturzflug den Screenshot-Upload automatisch.
+- **Dreistufiges Grounding (`Win32` → `UIA` → `Clef-2`):** Standard-Controls und beschriftete Electron-/Browser-Felder findet Sturzflug direkt lokal per Win32 oder Windows UI-Automation (`58–70 ms`, 0 Cloud-Tokens). Bei unbeschrifteten Icons, Canvas-Flächen oder mehrdeutigen Treffern übernimmt das zweistufige `Clef-2`-Raster (`8×5` grob, `5×5` fein) auf dem Original-Screenshot.
+- **Privat-Schutz ab Werk:** Sobald ein Passwortmanager (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`), Windows-Sicherheit, ein Inkognito-Fenster, ein Win32-Passwortfeld (`ES_PASSWORD`) oder ein UIA-Passwortfeld im Vordergrund steht, blockiert Sturzflug den Screenshot-Upload automatisch.
 - **Sofortige Übernahme:** Ein globales `WH_KEYBOARD_LL`-Hook schluckt `F9`, damit die Taste keine Ziel-App stört. Sobald du während eines mehrstufigen Plans selbst die Maus bewegst oder `Esc`/`Pause` drückst, bricht der Plan sofort ab.
 
 ## Gemessene Werte auf Windows 11
@@ -21,11 +21,12 @@ Gemessen auf einem Windows-11-Laptop (`3200×2000`, 200 % DPI, HDR aktiv) mit `s
 
 | Schritt | Messwert | Bemerkung |
 |---|---|---|
-| Binary-Größe | `7,6 MB` | Pure Go `1.27.5`, `CGO_ENABLED=0`, keine externen DLLs |
+| Binary-Größe | `~7,8 MB` | Pure Go `1.27.5`, `CGO_ENABLED=0`, keine externen DLLs |
 | Tier-0-Befehl (App, URL, Suche, Hotkey, Scroll) | `< 5 ms` | Komplett lokal, 0 API-Aufrufe |
-| Bildschirm-Capture (`3200×2000` HDR) | `68–86 ms` | DWM SDR-Tonemapping, kein HDR-Auswaschen |
-| Spracherkennung (`@cf/deepgram/nova-3`, DE) | `225–263 ms` | Warm über HTTP/2 Keep-Alive |
-| 2-Stufen-Grounding (`@cf/cloudflare/clef-2`) | `538–659 ms` | Stufe 1 (`8×5`) + Stufe 2 (`5×5`) auf Electron Dark-UI |
+| Lokale Zielsuche (Windows UI-Automation) | `58–70 ms` | Offline, 0 Tokens, auch in Electron/Chrome/Antigravity |
+| Lokaler Qwen-Entscheider (`qwen2.5:3b` + Veto) | `64–97 ms` | Warm auf RTX 5070, schattenseitig oder aktiv zuschaltbar |
+| Adaptiver `F9`-Nachlauf bei klarem Sprachende | `80 ms` | Verkürzt 250 ms automatisch bei sauberer Stille |
+| 2-Stufen-Grounding (`@cf/cloudflare/clef-2`) | `517–659 ms` | Fallback bei mehrdeutigen oder unbeschrifteten Zielen |
 
 ## Schnellstart
 

@@ -172,7 +172,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	} else {
 		fmt.Println("  Modus:     Push-to-Talk ([F9 halten] zum Sprechen)")
 	}
-	fmt.Printf("  Grounding: HWND-gebundener Frame-Cache + Win32 Fast-Path + Cloudflare %s\n", e.cfg.ClefModel)
+	fmt.Printf("  Grounding: Win32 (<1 ms) -> UI-Automation (~60 ms) -> Cloudflare %s\n", e.cfg.ClefModel)
 	fmt.Printf("  Planer:    %s | Lokaler Entscheider: %s (%s)\n", e.cfg.PlannerMode, e.cfg.LocalSelectorMode, e.cfg.OllamaModel)
 	if e.cfg.WakeMode {
 		fmt.Printf("  Startwort: \"%s\" (z. B. \"%s, öffne Chrome\" oder \"%s, klick auf die Chatbox\") | [F9] geht optional\n", wakeLabel, wakeLabel, wakeLabel)
@@ -470,6 +470,11 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 				fgAfterClick, _ := win32.ForegroundSnapshot()
 				if fgBeforeClick.HWND != 0 && fgAfterClick.HWND != fgBeforeClick.HWND {
 					fmt.Printf("[FOKUS] Fenster wechselte nach Klick auf %q — Folgetippen abgebrochen.\n", dec.VisualTarget)
+					break
+				}
+				if foc, err := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond); err != nil || !foc.Found || foc.IsPassword {
+					fmt.Printf("[FOKUS/SCHUTZ] Fokus nach Klick auf %q nicht sicher bestätigt (%v, pwd=%v) — Folgetippen abgebrochen.\n",
+						dec.VisualTarget, err, foc.IsPassword)
 					break
 				}
 			}
@@ -828,11 +833,40 @@ func (e *Engine) groundAndClick(ctx context.Context, ep uint64, target, button s
 		return e.applyClick(ctx, ep, fg.HWND, res, button, nil, 0, 0, tStart)
 	}
 
+	// Stage B: Windows UI-Automation Fast-Path (~58 ms, offline, 0 tokens — works in Antigravity, Chrome, Electron!)
+	// Skip UIA when the user explicitly gave a cursor-relative deictic phrase ("dort drüben").
+	uiaHasPassword := false
+	if !cursorHalo {
+		if uiaSnap, err := win32.DefaultUIA().SnapshotWindow(ctx, fg.HWND, 220*time.Millisecond); err == nil {
+			uiaHasPassword = uiaSnap.HasPassword
+			if !uiaHasPassword && len(uiaSnap.Elements) > 0 {
+				cands := make([]grounding.UIACandidate, 0, len(uiaSnap.Elements))
+				for _, el := range uiaSnap.Elements {
+					cands = append(cands, grounding.UIACandidate{
+						Name:              el.Name,
+						AutomationID:      el.AutomationID,
+						ControlType:       el.ControlType,
+						Left:              int(el.Bounds.Left),
+						Top:               int(el.Bounds.Top),
+						Right:             int(el.Bounds.Right),
+						Bottom:            int(el.Bounds.Bottom),
+						KeyboardFocusable: el.KeyboardFocusable,
+						HasKeyboardFocus:  el.HasKeyboardFocus,
+						IsPassword:        el.IsPassword,
+					})
+				}
+				if res, ok := grounding.TryUIAMatch(target, cands, uiaSnap.LatencyMs); ok {
+					return e.applyClick(ctx, ep, fg.HWND, res, button, nil, 0, 0, tStart)
+				}
+			}
+		}
+	}
+
 	// Privacy Guard check BEFORE taking/uploading any screenshot to Cloudflare!
 	if v := privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
 		ProcessName:       fg.ProcessName,
 		Title:             fg.Title,
-		HasPasswordFields: fg.HasPasswordFields,
+		HasPasswordFields: fg.HasPasswordFields || uiaHasPassword,
 	}); v.Blocked {
 		e.overlay.SetStatus(win32.StatePrivacyPaused, "PRIVAT-PAUSE")
 		fmt.Printf("[PRIVAT-SCHUTZ] %s\n", v.Reason)
@@ -1013,18 +1047,26 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 	return nil
 }
 
-// TestShot captures the active monitor, runs Hybrid Grounding for target, and writes a proof PNG.
+// TestShot captures the active monitor, runs 3-tier Hybrid Grounding (Win32 -> UIA -> Clef-2), and writes a proof PNG.
 func (e *Engine) TestShot(ctx context.Context, target, outPath string) (grounding.GroundResult, error) {
 	win32.EnablePerMonitorDPIV2()
 	defer e.capturer.Close()
 
 	fg, controls := win32.ForegroundSnapshot()
-	fmt.Printf("Aktives Fenster: %s (%s) | Win32-Controls: %d\n", fg.ProcessName, fg.Title, len(controls))
+	uiaSnap, uiaErr := win32.DefaultUIA().SnapshotWindow(ctx, fg.HWND, 260*time.Millisecond)
+	uiaCount := 0
+	uiaHasPwd := false
+	if uiaErr == nil {
+		uiaCount = len(uiaSnap.Elements)
+		uiaHasPwd = uiaSnap.HasPassword
+	}
+	fmt.Printf("Aktives Fenster: %s (%s) | Win32-Controls: %d | UIA-Kandidaten: %d (%.1f ms)\n",
+		fg.ProcessName, fg.Title, len(controls), uiaCount, uiaSnap.LatencyMs)
 
 	verdict := privacy.Check(e.cfg.PrivacyGuard, privacy.WindowInfo{
 		ProcessName:       fg.ProcessName,
 		Title:             fg.Title,
-		HasPasswordFields: fg.HasPasswordFields,
+		HasPasswordFields: fg.HasPasswordFields || uiaHasPwd,
 	})
 	if verdict.Blocked {
 		return grounding.GroundResult{}, fmt.Errorf("Privat-Schutz aktiv: %s", verdict.Reason)
@@ -1035,6 +1077,31 @@ func (e *Engine) TestShot(ctx context.Context, target, outPath string) (groundin
 		return grounding.GroundResult{}, err
 	}
 	fmt.Printf("Capture: %dx%d @ %d DPI (%.1f ms)\n", frame.Bounds.Width(), frame.Bounds.Height(), frame.DPI, frame.CaptureMs)
+
+	// Try local UIA match first (~58 ms, 0 tokens)
+	if uiaErr == nil && len(uiaSnap.Elements) > 0 {
+		cands := make([]grounding.UIACandidate, 0, len(uiaSnap.Elements))
+		for _, el := range uiaSnap.Elements {
+			cands = append(cands, grounding.UIACandidate{
+				Name:              el.Name,
+				AutomationID:      el.AutomationID,
+				ControlType:       el.ControlType,
+				Left:              int(el.Bounds.Left),
+				Top:               int(el.Bounds.Top),
+				Right:             int(el.Bounds.Right),
+				Bottom:            int(el.Bounds.Bottom),
+				KeyboardFocusable: el.KeyboardFocusable,
+				HasKeyboardFocus:  el.HasKeyboardFocus,
+				IsPassword:        el.IsPassword,
+			})
+		}
+		if res, ok := grounding.TryUIAMatch(target, cands, uiaSnap.LatencyMs); ok {
+			if outPath != "" {
+				_ = grounding.SaveClickProof(frame.Image, res.ScreenX-int(frame.Bounds.Left), res.ScreenY-int(frame.Bounds.Top), outPath)
+			}
+			return res, nil
+		}
+	}
 
 	res, err := e.grounder.Ground(ctx, frame.Image, int(frame.Bounds.Left), int(frame.Bounds.Top), target, false, -1, -1)
 	if err != nil {

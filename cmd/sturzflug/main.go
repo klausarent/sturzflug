@@ -195,6 +195,15 @@ func runDoctor(args []string) error {
 		fmt.Println(strings.Join(names, ", "))
 	}
 
+	// UI-Automation probe
+	fgDoc, _ := win32.ForegroundSnapshot()
+	if uSnap, uErr := win32.DefaultUIA().SnapshotWindow(context.Background(), fgDoc.HWND, 350*time.Millisecond); uErr != nil {
+		fmt.Printf("[WARN] UIA lokal:   %v\n", uErr)
+	} else {
+		fmt.Printf("[OK] UIA lokal:     %d interaktive Elemente in %.1f ms (Passwortfeld: %v)\n",
+			len(uSnap.Elements), uSnap.LatencyMs, uSnap.HasPassword)
+	}
+
 	// Config & Cloudflare status (NEVER prints token!)
 	if cfg.HasCloudflare() {
 		fmt.Printf("[OK] Cloudflare:    Account %s...%s + Token geladen\n",
