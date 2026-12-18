@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds runtime settings for Sturzflug. Secrets are never logged or printed.
@@ -40,6 +41,28 @@ type Config struct {
 	OllamaModel       string `json:"ollama_model"`
 	CFPlannerModel    string `json:"cf_planner_model"`
 
+	// Decider (fast action selection) and Planner (task planning) may use
+	// separate Ollama endpoints/models. Empty fields fall back to the
+	// shared OllamaURL/OllamaModel above, so existing configs keep working.
+	DeciderOllamaURL   string `json:"decider_ollama_url,omitempty"`
+	DeciderOllamaModel string `json:"decider_ollama_model,omitempty"`
+	PlannerOllamaURL   string `json:"planner_ollama_url,omitempty"`
+	PlannerOllamaModel string `json:"planner_ollama_model,omitempty"`
+
+	// Model comparison mode (03-Vertrag.md). Default OFF. When on, an
+	// OpenAI-compatible decision endpoint proposes actions that are only
+	// logged — every Windows input is locked. Gemini Live stays the
+	// untouched baseline whenever CompareMode is false.
+	CompareMode           bool   `json:"compare_mode"`
+	CompareBaseURL        string `json:"compare_base_url"` // no trailing slash; mock default, tunnel: http://127.0.0.1:18471/v1
+	CompareModel          string `json:"compare_model"`
+	CompareTimeoutSeconds int    `json:"compare_timeout_seconds"` // default 5, no retries
+	CompareToken          string `json:"compare_token,omitempty"` // bearer token from protected config, never logged
+	CompareSTTProvider    string `json:"compare_stt_provider,omitempty"`
+	CompareDeciderModel   string `json:"compare_decider_model,omitempty"`
+	ComparePlannerModel   string `json:"compare_planner_model,omitempty"`
+	CompareAllowedApps    string `json:"compare_allowed_apps,omitempty"` // comma-separated app whitelist for app proposals
+
 	// Execution & UX
 	WakeMode        bool   `json:"wake_mode"` // true = hands-free wake word ("Luno"), false = F9 PTT only
 	WakeWord        string `json:"wake_word"` // default "luno"
@@ -64,29 +87,33 @@ type Config struct {
 // Default returns sensible German-first defaults for Windows 11.
 func Default() Config {
 	return Config{
-		LiveMode:          "auto",
-		GeminiLiveModel:   "models/gemini-4-live",
-		STTProvider:       "cf-whisper",
-		STTModel:          "@cf/openai/whisper-large-v3-turbo",
-		Language:          "de",
-		ClefModel:         "@cf/cloudflare/clef-2",
-		GrounderMaxW:      960,
-		GrounderMaxH:      600,
-		GrounderQuality:   75,
-		PlannerMode:       "auto",
-		LocalSelectorMode: "active",
-		OllamaURL:         "http://127.0.0.1:11434",
-		OllamaModel:       "qwen2.5:3b",
-		CFPlannerModel:    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-		WakeMode:          true,
-		WakeWord:          "luno",
-		DryRun:            false,
-		ShowOverlay:       true,
-		PrivacyGuard:      true,
-		SaveLastClick:     true,
-		AudioDeviceID:     -1,
-		PTTPostRollMs:     250,
-		TakeoverPxDelta:   22,
+		LiveMode:              "auto",
+		GeminiLiveModel:       "models/gemini-4-live",
+		STTProvider:           "cf-whisper",
+		STTModel:              "@cf/openai/whisper-large-v3-turbo",
+		Language:              "de",
+		ClefModel:             "@cf/cloudflare/clef-2",
+		GrounderMaxW:          960,
+		GrounderMaxH:          600,
+		GrounderQuality:       75,
+		PlannerMode:           "auto",
+		LocalSelectorMode:     "active",
+		OllamaURL:             "http://127.0.0.1:11434",
+		OllamaModel:           "qwen2.5:3b",
+		CFPlannerModel:        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		CompareMode:           false,
+		CompareBaseURL:        "http://127.0.0.1:18470/v1",
+		CompareModel:          "luno-test",
+		CompareTimeoutSeconds: 5,
+		WakeMode:              true,
+		WakeWord:              "luno",
+		DryRun:                false,
+		ShowOverlay:           true,
+		PrivacyGuard:          true,
+		SaveLastClick:         true,
+		AudioDeviceID:         -1,
+		PTTPostRollMs:         250,
+		TakeoverPxDelta:       22,
 
 		ConversationMemory:            true,
 		ConversationBudgetChars:       1200,
@@ -180,6 +207,40 @@ func Load(customPath string) (Config, error) {
 	if v := lookup("STURZFLUG_OLLAMA_MODEL"); v != "" {
 		cfg.OllamaModel = v
 	}
+	if v := lookup("STURZFLUG_DECIDER_OLLAMA_URL"); v != "" {
+		cfg.DeciderOllamaURL = v
+	}
+	if v := lookup("STURZFLUG_DECIDER_OLLAMA_MODEL"); v != "" {
+		cfg.DeciderOllamaModel = v
+	}
+	if v := lookup("STURZFLUG_PLANNER_OLLAMA_URL"); v != "" {
+		cfg.PlannerOllamaURL = v
+	}
+	if v := lookup("STURZFLUG_PLANNER_OLLAMA_MODEL"); v != "" {
+		cfg.PlannerOllamaModel = v
+	}
+	if v := lookup("STURZFLUG_COMPARE_MODE"); v != "" {
+		switch strings.ToLower(v) {
+		case "on", "true", "1", "ja":
+			cfg.CompareMode = true
+		case "off", "false", "0", "nein":
+			cfg.CompareMode = false
+		}
+	}
+	if v := lookup("STURZFLUG_COMPARE_BASE_URL"); v != "" {
+		cfg.CompareBaseURL = v
+	}
+	if v := lookup("STURZFLUG_COMPARE_MODEL"); v != "" {
+		cfg.CompareModel = v
+	}
+	if v := lookup("STURZFLUG_COMPARE_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.CompareTimeoutSeconds = n
+		}
+	}
+	if v := lookup("STURZFLUG_COMPARE_TOKEN"); v != "" {
+		cfg.CompareToken = v
+	}
 	if v := lookup("STURZFLUG_CLEF_MODEL"); v != "" {
 		cfg.ClefModel = v
 	}
@@ -256,8 +317,66 @@ func Load(customPath string) (Config, error) {
 	if cfg.ConversationClarifyTTLSeconds <= 0 {
 		cfg.ConversationClarifyTTLSeconds = def.ConversationClarifyTTLSeconds
 	}
+	if strings.TrimSpace(cfg.CompareBaseURL) == "" {
+		cfg.CompareBaseURL = def.CompareBaseURL
+	}
+	cfg.CompareBaseURL = strings.TrimRight(strings.TrimSpace(cfg.CompareBaseURL), "/")
+	if strings.TrimSpace(cfg.CompareModel) == "" {
+		cfg.CompareModel = def.CompareModel
+	}
+	if cfg.CompareTimeoutSeconds <= 0 {
+		cfg.CompareTimeoutSeconds = def.CompareTimeoutSeconds
+	}
 
 	return cfg, nil
+}
+
+// DeciderOllama returns the endpoint/model for the fast action selector,
+// falling back to the shared Ollama settings.
+func (c Config) DeciderOllama() (url, model string) {
+	url, model = c.OllamaURL, c.OllamaModel
+	if strings.TrimSpace(c.DeciderOllamaURL) != "" {
+		url = c.DeciderOllamaURL
+	}
+	if strings.TrimSpace(c.DeciderOllamaModel) != "" {
+		model = c.DeciderOllamaModel
+	}
+	return url, model
+}
+
+// PlannerOllama returns the endpoint/model for the task planner,
+// falling back to the shared Ollama settings.
+func (c Config) PlannerOllama() (url, model string) {
+	url, model = c.OllamaURL, c.OllamaModel
+	if strings.TrimSpace(c.PlannerOllamaURL) != "" {
+		url = c.PlannerOllamaURL
+	}
+	if strings.TrimSpace(c.PlannerOllamaModel) != "" {
+		model = c.PlannerOllamaModel
+	}
+	return url, model
+}
+
+// CompareTimeout is the per-request timeout for the comparison adapter.
+func (c Config) CompareTimeout() time.Duration {
+	if c.CompareTimeoutSeconds <= 0 {
+		return 5 * time.Second
+	}
+	return time.Duration(c.CompareTimeoutSeconds) * time.Second
+}
+
+// CompareApps parses the comparison app whitelist.
+func (c Config) CompareApps() []string {
+	var out []string
+	for _, p := range strings.Split(c.CompareAllowedApps, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"Chrome", "Excel", "Outlook"}
+	}
+	return out
 }
 
 // Save writes the configuration to disk with restrictive user permissions.
