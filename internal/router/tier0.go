@@ -64,7 +64,7 @@ var (
 	reDictate   = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
 	reSearch    = regexp.MustCompile(`(?i)^(?:such(?:e|en)?|google|googeln|recherchier(?:e|en)?)\s+(?:(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+)?(?:nach\s+)?(.+)$`)
 	reSearch2   = regexp.MustCompile(`(?i)^(?:auf|bei|in)\s+(google|youtube|amazon|wikipedia|github)\s+(?:nach\s+)?(.+?)\s+suchen$`)
-	reOpen      = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|wechsel(?:e|n)?(?:\s+zu)?|geh(?:e|en)?\s+(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?)\s+(.+?)(?:\s+auf)?$`)
+	reOpen      = regexp.MustCompile(`(?i)^(?:öffne(?:n)?|oeffne(?:n)?|starte(?:n)?|navigier(?:e|en)?\s+(?:zu|auf)|wechsel(?:e|n)?(?:\s+zu)?|geh(?:e|en)?\s+(?:zu|auf)|zeig(?:e|en)?(?:\s+mir)?|mach(?:e|en)?|ruf(?:e|en)?)\s+(.+?)(?:\s+auf)?$`)
 	reOpenAfter = regexp.MustCompile(`(?i)^(.+?)\s+(?:öffnen|oeffnen|starten|aufmachen)$`)
 	reClick     = regexp.MustCompile(`(?i)^(doppelklick(?:e|en)?|rechtsklick(?:e|en)?|klick(?:e|en)?|drück(?:e|en)?|tipp(?:e|en)?)\s+(?:bitte\s+)?(?:auf\s+|in\s+|ins\s+|an\s+)?(.+)$`)
 	reDomain    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$`)
@@ -186,6 +186,15 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 	if m := reOpen.FindStringSubmatch(norm); len(m) == 2 {
 		if d, ok := tryOpenTarget(m[1]); ok {
 			return d
+		}
+		// Navigation phrasing ("navigiere zu X", "geh zu X", "geh auf X") with unknown target -> Planner (1-step URL)
+		if strings.HasPrefix(norm, "navigier") || strings.HasPrefix(norm, "geh zu ") || strings.HasPrefix(norm, "geh auf ") ||
+			strings.HasPrefix(norm, "gehe zu ") || strings.HasPrefix(norm, "gehe auf ") {
+			return Decision{
+				Kind:   ActionNeedsPlan,
+				Text:   raw,
+				Reason: "Web-Navigation -> Planer",
+			}
 		}
 	}
 	if m := reOpenAfter.FindStringSubmatch(norm); len(m) == 2 {

@@ -39,3 +39,27 @@ func TestParseAndValidatePlanAtomicRejection(t *testing.T) {
 		t.Fatalf("expected default click button left, got %q", steps[2].Button)
 	}
 }
+
+func TestExtractCFResponseTextArrayAndString(t *testing.T) {
+	// Cloudflare Llama-3.3-70B-FP8-Fast frequently returns result.response as a direct JSON array.
+	directArr := []byte(`{"success":true,"result":{"response":[{"op":"open_url","url":"https://www.spiegel.de"}]}}`)
+	s, err := extractCFResponseText(directArr)
+	if err != nil {
+		t.Fatalf("extractCFResponseText(array) failed: %v", err)
+	}
+	steps, err := ParseAndValidatePlan(s)
+	if err != nil || len(steps) != 1 || steps[0].URL != "https://www.spiegel.de" {
+		t.Fatalf("unexpected steps from direct array: %+v, err=%v", steps, err)
+	}
+
+	// Standard string response must also work.
+	strResp := []byte(`{"success":true,"result":{"response":"[{\"op\":\"open_app\",\"app\":\"chrome\"}]"}}`)
+	s2, err := extractCFResponseText(strResp)
+	if err != nil {
+		t.Fatalf("extractCFResponseText(string) failed: %v", err)
+	}
+	steps2, err := ParseAndValidatePlan(s2)
+	if err != nil || len(steps2) != 1 || steps2[0].App != "chrome" {
+		t.Fatalf("unexpected steps from string response: %+v, err=%v", steps2, err)
+	}
+}

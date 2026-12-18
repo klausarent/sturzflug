@@ -26,6 +26,8 @@ func TestRouteGermanTier0(t *testing.T) {
 		{"Chrome öffnen", ActionOpenApp, "chrome"},
 		{"Chrome", ActionOpenApp, "chrome"},
 		{"wechsel zu Outlook", ActionOpenApp, "outlook"},
+		{"Navigiere zu Amazon", ActionOpenURL, "https://www.amazon.de"},
+		{"Navigiere zu Spiegel Online", ActionNeedsPlan, ""},
 		{"Esmecron", ActionNone, ""},
 		{"After Chrome", ActionNone, ""},
 		{"That's McCrone.", ActionNone, ""},

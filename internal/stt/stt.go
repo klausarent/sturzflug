@@ -148,7 +148,8 @@ func (c *Client) transcribeCFWhisper(ctx context.Context, wav []byte) (Result, e
 		"audio":                      base64.StdEncoding.EncodeToString(wav),
 		"language":                   c.opts.Language,
 		"task":                       "transcribe",
-		"vad_filter":                 true,
+		"beam_size":                  1,
+		"vad_filter":                 false,
 		"condition_on_previous_text": false,
 		"initial_prompt":             "Luno, öffne Chrome. Luno, öffne Outlook. Luno, geh auf heise punkt de. Luno, such auf YouTube nach. Luno, klick auf die Chatbox. Luno, schreib. Luno, scroll runter. Luno, rückgängig. Luno, abbrechen.",
 	}

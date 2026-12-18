@@ -67,11 +67,11 @@ func New(opts Options) *Planner {
 	return &Planner{opts: opts, client: hc}
 }
 
-const systemPrompt = `You are the fast Windows 11 desktop action planner for Sturzflug (German voice assistant).
+const systemPrompt = `You are the fast Windows 11 desktop action planner for Sturzflug (German voice assistant, wake word Luno).
 Return ONLY a valid JSON array of 1 to 5 steps. No markdown, no explanations.
 Allowed ops:
 - {"op":"open_app","app":"chrome|outlook|explorer|terminal|antigravity|editor|rechner"}
-- {"op":"open_url","url":"https://..."} (prefer direct search URLs like https://www.google.de/search?q=... or https://www.youtube.com/results?search_query=...)
+- {"op":"open_url","url":"https://..."} (use direct website URLs or https://www.google.de/search?q=... / https://www.youtube.com/results?search_query=...)
 - {"op":"click_target","target":"concise English visual UI description","button":"left|double|right"}
 - {"op":"type","text":"exact German text to type"}
 - {"op":"hotkey","keys":["ctrl","l"]}
@@ -79,20 +79,22 @@ Allowed ops:
 - {"op":"sleep","ms":600}
 
 Rules:
-1. Keep plans minimal (1-3 steps whenever possible).
-2. Always write click_target "target" in crisp English visual terms (e.g. "first blue search result link", "chat input text box", "send arrow button"). Never click Google Lens/camera icons.
-3. For web searches, use open_url directly instead of clicking search bars.
+1. Keep plans minimal (1 step whenever possible).
+2. For "geh zu X" / "navigiere zu X" / "öffne Webseite X", emit ONLY 1 step: {"op":"open_url","url":"https://..."}. NEVER add click_target unless the user explicitly asked to click something.
+3. Always write click_target "target" in crisp English visual terms (e.g. "first blue search result link", "chat input text box", "send arrow button"). Never click Google Lens/camera icons.
 4. Only http:// or https:// URLs are allowed.
 
 Examples:
 User: "öffne Chrome und such nach Wetter Berlin"
 [{"op":"open_url","url":"https://www.google.de/search?q=Wetter+Berlin"}]
+User: "Navigiere zu Spiegel"
+[{"op":"open_url","url":"https://www.spiegel.de"}]
 User: "klick in die Chatbox und schreib Hallo zusammen"
 [{"op":"click_target","target":"chat input text box"},{"op":"sleep","ms":150},{"op":"type","text":"Hallo zusammen"}]
 User: "such nach Heise News und klick auf das erste Ergebnis"
 [{"op":"open_url","url":"https://www.google.de/search?q=Heise+News"},{"op":"sleep","ms":1200},{"op":"click_target","target":"first blue organic search result link"}]`
 
-// Plan produces validated steps using Ollama (if available) or Cloudflare Workers AI LLM.
+// Plan produces validated steps using Cloudflare fast LLM (or local Ollama).
 func (p *Planner) Plan(ctx context.Context, utterance, activeWindow string) ([]Step, string, error) {
 	mode := strings.ToLower(strings.TrimSpace(p.opts.Mode))
 	if mode == "off" {
@@ -115,21 +117,23 @@ func (p *Planner) Plan(ctx context.Context, utterance, activeWindow string) ([]S
 		}
 		steps, err := ParseAndValidatePlan(raw)
 		return steps, "cf-llm", err
-	default: // "auto": try local Ollama with short probe, fallback to Cloudflare LLM
-		oCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		raw, err := p.callOllama(oCtx, userMsg)
-		cancel()
-		if err == nil {
-			if steps, pErr := ParseAndValidatePlan(raw); pErr == nil {
-				return steps, "ollama", nil
+	default: // "auto": prefer fast Cloudflare LLM (~300 ms, 0 VRAM), fallback to local Ollama
+		if p.opts.CloudflareAccountID != "" && p.opts.CloudflareToken != "" {
+			raw, err := p.callCFLLM(ctx, userMsg)
+			if err == nil {
+				if steps, pErr := ParseAndValidatePlan(raw); pErr == nil {
+					return steps, "cf-llm", nil
+				}
 			}
 		}
-		raw, err = p.callCFLLM(ctx, userMsg)
+		oCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		raw, err := p.callOllama(oCtx, userMsg)
+		cancel()
 		if err != nil {
-			return nil, "cf-llm", err
+			return nil, "ollama", err
 		}
 		steps, err := ParseAndValidatePlan(raw)
-		return steps, "cf-llm", err
+		return steps, "ollama", err
 	}
 }
 
@@ -204,15 +208,32 @@ func (p *Planner) callCFLLM(ctx context.Context, userMsg string) (string, error)
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("CF-Planner HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	return extractCFResponseText(body)
+}
+
+// extractCFResponseText handles Cloudflare Workers AI returning result.response either as a JSON
+// string OR directly as a parsed JSON array/object (common with Llama-3.3-70B-FP8-Fast).
+func extractCFResponseText(body []byte) (string, error) {
 	var parsed struct {
 		Result struct {
-			Response string `json:"response"`
+			Response json.RawMessage `json:"response"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", err
 	}
-	return parsed.Result.Response, nil
+	raw := bytes.TrimSpace(parsed.Result.Response)
+	if len(raw) == 0 {
+		return "", errors.New("CF-Planner lieferte leere Antwort")
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", err
+		}
+		return s, nil
+	}
+	return string(raw), nil
 }
 
 // ParseAndValidatePlan extracts the JSON array from an LLM response and enforces strict op/URL rules.
