@@ -93,6 +93,9 @@ Optionen für run:
   --stt <provider>        Classic-STT-Provider (cf-whisper, cf-nova3, openai-compat)
   --local-selector <mod>  Lokaler Qwen-Entscheider im Classic-Modus: active, shadow, off
   --dry-run               Simulationsmodus (zeigt Ziele & Klicks, klickt aber nicht)
+  --compare               Vergleichsmodus: Adapter-Modell schlägt nur vor, alle Windows-Eingaben gesperrt
+  --compare-url <url>     Vergleichs-Adapter Basis-URL (Standard: http://127.0.0.1:18470/v1)
+  --compare-model <id>    Vergleichs-Modell-ID (Standard: luno-test)
   --no-overlay            Ohne Luno-Avatar-Overlay starten
   --no-privacy-guard      Passwortmanager-Schutz deaktivieren
   --config <pfad>         Eigene config.json laden
@@ -111,6 +114,9 @@ func runAssistant(args []string) error {
 	selFlag := fs.String("local-selector", "", "Lokaler Qwen-Entscheider (active, shadow, off)")
 	liveFlag := fs.String("live", "", "Multimodaler Live-Modus (auto, gemini, off)")
 	liveModelFlag := fs.String("live-model", "", "Gemini-Live-Modell (Standard: models/gemini-4-live)")
+	compareFlag := fs.Bool("compare", false, "Vergleichsmodus (03-Vertrag): Modellvorschläge nur protokollieren, KEINE Windows-Eingaben")
+	compareURLFlag := fs.String("compare-url", "", "Vergleichs-Adapter Basis-URL (Standard: http://127.0.0.1:18470/v1, Tunnel: http://127.0.0.1:18471/v1)")
+	compareModelFlag := fs.String("compare-model", "", "Vergleichs-Modell-ID (Standard: luno-test)")
 	cfgPath := fs.String("config", "", "Pfad zur config.json")
 	_ = fs.Parse(args)
 
@@ -144,6 +150,15 @@ func runAssistant(args []string) error {
 	}
 	if strings.TrimSpace(*liveModelFlag) != "" {
 		cfg.GeminiLiveModel = strings.TrimSpace(*liveModelFlag)
+	}
+	if *compareFlag {
+		cfg.CompareMode = true
+	}
+	if strings.TrimSpace(*compareURLFlag) != "" {
+		cfg.CompareBaseURL = strings.TrimRight(strings.TrimSpace(*compareURLFlag), "/")
+	}
+	if strings.TrimSpace(*compareModelFlag) != "" {
+		cfg.CompareModel = strings.TrimSpace(*compareModelFlag)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
