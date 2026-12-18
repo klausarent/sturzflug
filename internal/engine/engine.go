@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/klausarent/sturzflug/internal/config"
+	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/journal"
 	"github.com/klausarent/sturzflug/internal/loopguard"
@@ -49,6 +50,7 @@ type Engine struct {
 	planner  *planner.Planner
 	selector *planner.LocalSelector
 	journal  *journal.Journal
+	convo    *conversation.Store
 
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
@@ -110,6 +112,17 @@ func New(cfg config.Config) *Engine {
 		selector: planner.NewLocalSelector(cfg.OllamaURL, cfg.OllamaModel),
 		journal:  journal.New(32),
 	}
+	// Local conversation memory (chat/goal history). Failure to load must
+	// never block startup: fall back to a memory-only store.
+	convo, err := conversation.New(conversation.Options{
+		Path:    cfg.ConversationFilePath(),
+		Enabled: cfg.ConversationMemory,
+	})
+	if err != nil {
+		fmt.Printf("[KONTEXT] Gesprächsgedächtnis nicht geladen (%v) — nur Sitzung\n", err)
+		convo, _ = conversation.New(conversation.Options{Enabled: cfg.ConversationMemory})
+	}
+	e.convo = convo
 	e.dryRun.Store(cfg.DryRun)
 	return e
 }
@@ -1812,6 +1825,19 @@ func (e *Engine) recordActionContext(utterance string, dec router.Decision, hwnd
 	if dec.Kind == router.ActionTypeText {
 		return
 	}
+	// Persistent conversation memory: what was said and done, so later
+	// follow-ups resolve against history. Scope keeps work/private apart.
+	if e.convo != nil {
+		e.convo.Record(conversation.Turn{
+			Scope:     e.cfg.ConversationScope,
+			Utterance: utterance,
+			Action:    dec.Reason,
+			App:       dec.AppName,
+			Target:    dec.VisualTarget,
+			URL:       dec.URL,
+			Query:     dec.SearchQuery,
+		})
+	}
 	summary := fmt.Sprintf("Nutzer: %q -> %s", utterance, dec.Reason)
 	if dec.URL != "" {
 		summary += " (" + dec.URL + ")"
@@ -1847,6 +1873,13 @@ func (e *Engine) hasRecentContext(ttl time.Duration) bool {
 }
 
 func (e *Engine) recentTurnsPrompt() string {
+	// Conversation memory first: open goal + compacted history + recent
+	// turns, hard-capped by the configured character budget.
+	if e.convo != nil && e.convo.Enabled() {
+		if p := e.convo.Prompt(e.cfg.ConversationScope, e.cfg.ConversationBudgetChars); p != "" {
+			return "Gesprächsverlauf (lokales Gedächtnis, nur zur Einordnung der aktuellen Äußerung):\n" + p
+		}
+	}
 	e.ctxMu.Lock()
 	defer e.ctxMu.Unlock()
 	if e.lastCtxAt.IsZero() || time.Since(e.lastCtxAt) > 60*time.Second || len(e.recentTurns) == 0 {

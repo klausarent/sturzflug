@@ -50,6 +50,13 @@ type Config struct {
 	AudioDeviceID   int    `json:"audio_device_id"` // -1 = WAVE_MAPPER (Windows default)
 	PTTPostRollMs   int    `json:"ptt_post_roll_ms"`
 	TakeoverPxDelta int    `json:"takeover_px_delta"`
+
+	// Conversation memory: local chat/goal history so follow-ups resolve
+	// against context. Stored next to config.json, never synced.
+	ConversationMemory      bool   `json:"conversation_memory"`
+	ConversationPath        string `json:"conversation_path,omitempty"`
+	ConversationBudgetChars int    `json:"conversation_budget_chars"` // hard prompt cap
+	ConversationScope       string `json:"conversation_scope"`        // "private" default; keeps work/private apart
 }
 
 // Default returns sensible German-first defaults for Windows 11.
@@ -78,6 +85,10 @@ func Default() Config {
 		AudioDeviceID:   -1,
 		PTTPostRollMs:   250,
 		TakeoverPxDelta: 22,
+
+		ConversationMemory:      true,
+		ConversationBudgetChars: 1200,
+		ConversationScope:       "private",
 	}
 }
 
@@ -88,6 +99,15 @@ func DefaultConfigPath() string {
 		return "sturzflug.config.json"
 	}
 	return filepath.Join(dir, "Sturzflug", "config.json")
+}
+
+// ConversationFilePath returns the local conversation-memory file:
+// the configured path, or conversation.json next to config.json.
+func (c Config) ConversationFilePath() string {
+	if strings.TrimSpace(c.ConversationPath) != "" {
+		return c.ConversationPath
+	}
+	return filepath.Join(filepath.Dir(DefaultConfigPath()), "conversation.json")
 }
 
 // Load merges Defaults -> config.json -> .env fallback -> process environment variables.
@@ -160,6 +180,17 @@ func Load(customPath string) (Config, error) {
 	if v := lookup("STURZFLUG_CLEF_MODEL"); v != "" {
 		cfg.ClefModel = v
 	}
+	if v := lookup("STURZFLUG_CONVERSATION_MEMORY"); v != "" {
+		switch strings.ToLower(v) {
+		case "off", "false", "0", "nein":
+			cfg.ConversationMemory = false
+		case "on", "true", "1", "ja":
+			cfg.ConversationMemory = true
+		}
+	}
+	if v := lookup("STURZFLUG_CONVERSATION_SCOPE"); v != "" {
+		cfg.ConversationScope = v
+	}
 
 	// Normalize empty fields back to defaults.
 	def := Default()
@@ -207,6 +238,12 @@ func Load(customPath string) (Config, error) {
 	}
 	if cfg.TakeoverPxDelta <= 0 {
 		cfg.TakeoverPxDelta = def.TakeoverPxDelta
+	}
+	if cfg.ConversationBudgetChars <= 0 {
+		cfg.ConversationBudgetChars = def.ConversationBudgetChars
+	}
+	if strings.TrimSpace(cfg.ConversationScope) == "" {
+		cfg.ConversationScope = def.ConversationScope
 	}
 
 	return cfg, nil

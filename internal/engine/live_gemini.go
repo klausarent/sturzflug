@@ -64,7 +64,12 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 	updateLiveHUD()
 
 	wakeLabel := strings.ToUpper(e.cfg.WakeWord[:1]) + e.cfg.WakeWord[1:]
+	systemInstruction := live.BuildSystemInstruction(wakeLabel, !e.cfg.WakeMode)
+	if ctxBlock := e.recentTurnsPrompt(); ctxBlock != "" {
+		systemInstruction += "\n7. GESPRÄCHSKONTEXT: Nutze den Verlauf, um Referenzen wie \"das\", \"dort\", \"nochmal\" und das offene Ziel einzuordnen. Bei echter Mehrdeutigkeit stelle eine kurze Rückfrage statt abzubrechen.\n" + ctxBlock
+	}
 	liveClient := live.NewClient(live.Options{
+		SystemInstruction: systemInstruction,
 		APIKey:   e.cfg.GeminiAPIKey,
 		Model:    e.cfg.GeminiLiveModel,
 		WakeWord: wakeLabel,
