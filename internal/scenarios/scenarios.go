@@ -24,6 +24,7 @@ import (
 
 	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/decision"
+	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/planner"
 	"github.com/klausarent/sturzflug/internal/router"
 )
@@ -210,6 +211,7 @@ func RunSimulated() []Result {
 	out = append(out, scenarioAmbiguousAbort()...)
 	out = append(out, scenarioWorkApps()...)
 	out = append(out, scenarioMonitors()...)
+	out = append(out, scenarioDenebolaLive()...)
 	return out
 }
 
@@ -430,4 +432,47 @@ func scenarioMonitors() []Result {
 	r5 := check("mon-drag-stale", "Fenster über DPI-Grenze → abort_stale",
 		j.Verdict == decision.AbortStale, j.Reason)
 	return []Result{r1, r2, r3, r4, r5}
+}
+
+// Denebola field test 2026-12-18 (Gemini Live): GSC property-search
+// loop, elevated installer clicks, Alt+F4 policy, Notepad foreground.
+func scenarioDenebolaLive() []Result {
+	ctx := planner.FormatScreenContext("chrome.exe — Search Console", "", nil, []planner.ScreenElement{
+		{ID: 44, Kind: "Edit", Name: "Property suchen", CenterX: 384, CenterY: 362},
+		{ID: 45, Kind: "Button", Name: "emotionaleffects.de", CenterX: 388, CenterY: 362},
+	})
+	r1 := check("gsc-near-targets", "Suchfeld vs. Toggle unterscheidbar + Warnung",
+		strings.Contains(ctx, "EINGABEFELD") && strings.Contains(ctx, "ACHTUNG nahe Ziele"), ctx)
+
+	g := liveguard.New()
+	g.BeginUtterance("zeig mir die Leistung von Rückenwind Eltern")
+	for i := 0; i < 2; i++ {
+		g.RecordAfter(liveguard.Action{Tool: "click_id", Target: "emotionaleffects.de", X: 388, Y: 362, Changed: true, ChangedKnown: true})
+	}
+	j := g.CheckBefore(liveguard.Action{Tool: "click_id", Target: "landorya.world", X: 388, Y: 362})
+	r2 := check("gsc-loop-stuck", "Dritter Toggle-Klick wird als Stuck verweigert",
+		j.Verdict == liveguard.WarnStuck, j.Message)
+
+	g2 := liveguard.New()
+	g2.BeginUtterance("schließ die Installation ab")
+	for i := 0; i < 2; i++ {
+		g2.RecordAfter(liveguard.Action{Tool: "click_target", Target: "OK button in the Installer Language dialog", Changed: false, ChangedKnown: true})
+	}
+	j2 := g2.CheckBefore(liveguard.Action{Tool: "click_target", Target: "OK button in the installer language window"})
+	r3 := check("installer-uipi", "Wirkungslose Installer-Klicks stoppen ehrlich",
+		j2.Verdict == liveguard.WarnStuck && liveguard.ZeroElementsWarning(0, true) != "", j2.Message)
+
+	p1 := liveguard.JudgeHotkey([]string{"alt", "f4"}, "Schließ beides, Luno.")
+	p2 := liveguard.JudgeHotkey([]string{"alt", "f4"}, "öffne Excel")
+	r4 := check("alt-f4-policy", "Alt+F4 nur bei ausdrücklichem Schließen",
+		p1.Allowed && !p2.Allowed && p2.ConfirmRequired, p2.Message)
+
+	r5 := check("open-app-verify", "Notepad-Vordergrund wird verifiziert",
+		liveguard.AppForegroundMatch("notepad", "notepad.exe", "Unbenannt – Editor") &&
+			!liveguard.AppForegroundMatch("notepad", "chrome.exe", "Search Console"), "")
+
+	cands := liveguard.CandidatesFor("Rückenwind Eltern", []string{"rueckenwind-eltern.de", "landorya.world"}, 8)
+	r6 := check("type-candidates", "Ergebnis-Kandidaten nach Tippen im Tool-Ergebnis",
+		len(cands) == 1 && cands[0] == "rueckenwind-eltern.de", fmt.Sprintf("%v", cands))
+	return []Result{r1, r2, r3, r4, r5, r6}
 }

@@ -13,6 +13,8 @@ import (
 	"github.com/klausarent/sturzflug/internal/decision"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/live"
+	"github.com/klausarent/sturzflug/internal/liveguard"
+	"github.com/klausarent/sturzflug/internal/loopguard"
 	"github.com/klausarent/sturzflug/internal/privacy"
 	"github.com/klausarent/sturzflug/internal/router"
 	"github.com/klausarent/sturzflug/internal/win32"
@@ -71,10 +73,10 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 	}
 	liveClient := live.NewClient(live.Options{
 		SystemInstruction: systemInstruction,
-		APIKey:   e.cfg.GeminiAPIKey,
-		Model:    e.cfg.GeminiLiveModel,
-		WakeWord: wakeLabel,
-		PTTOnly:  !e.cfg.WakeMode,
+		APIKey:            e.cfg.GeminiAPIKey,
+		Model:             e.cfg.GeminiLiveModel,
+		WakeWord:          wakeLabel,
+		PTTOnly:           !e.cfg.WakeMode,
 	})
 	go liveClient.Run(ctx)
 
@@ -123,9 +125,9 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 
 	// Serialize tool batches cleanly with per-batch cancellable context so barge-in / PanicStop aborts immediately.
 	var (
-		toolMu        sync.Mutex
-		toolCancel    context.CancelFunc
-		cancelledIDs  = map[string]bool{}
+		toolMu       sync.Mutex
+		toolCancel   context.CancelFunc
+		cancelledIDs = map[string]bool{}
 	)
 	cancelActiveTool := func(ids []string) {
 		toolMu.Lock()
@@ -322,6 +324,42 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 	}
 }
 
+// postActionObserve captures the screen after an action, stores it
+// as the fresh ID table and reports whether anything changed versus
+// before. This is the evidence the model gets instead of a bare
+// ok:true it could turn into a false progress claim (installer loop
+// in the Denebola test: five clicks, screen never changed).
+func (e *Engine) postActionObserve(ctx context.Context, stateMu *sync.Mutex, lastScreen *plannerScreenState, before plannerScreenState) (plannerScreenState, bool, bool) {
+	time.Sleep(180 * time.Millisecond)
+	screen := e.capturePlannerScreenContext(ctx)
+	stateMu.Lock()
+	*lastScreen = screen
+	stateMu.Unlock()
+	if before.screenCtx == "" && before.hwnd == 0 {
+		return screen, false, false
+	}
+	changed := screen.hwnd != before.hwnd ||
+		loopguard.Fingerprint(screen.screenCtx) != loopguard.Fingerprint(before.screenCtx)
+	return screen, changed, true
+}
+
+func screenElementNames(screen plannerScreenState) []string {
+	names := make([]string, 0, len(screen.idMap))
+	for _, el := range screen.idMap {
+		if strings.TrimSpace(el.Name) != "" {
+			names = append(names, el.Name)
+		}
+	}
+	return names
+}
+
+func stuckToolResult(j liveguard.Judgment) map[string]any {
+	return map[string]any{
+		"ok": false, "verdict": "stuck", "reason": j.Reason,
+		"repetitions": j.Count, "error": j.Message, "next": j.Message,
+	}
+}
+
 func (e *Engine) executeLiveToolCall(
 	ctx context.Context,
 	client *live.Client,
@@ -332,6 +370,9 @@ func (e *Engine) executeLiveToolCall(
 ) map[string]any {
 	t0 := time.Now()
 	fmt.Printf("[TOOL] %s", fc.Name)
+	if e.liveGuard != nil {
+		e.liveGuard.BeginUtterance(userUtterance)
+	}
 
 	switch fc.Name {
 	case "observe_screen":
@@ -358,13 +399,18 @@ func (e *Engine) executeLiveToolCall(
 			}
 		}
 		fmt.Printf(" (UIA: %d Elemente, Bild=%v, %.0f ms)\n", len(screen.idMap), sentImage, msSince(t0))
-		return map[string]any{
+		out := map[string]any{
 			"ok":            true,
 			"protected":     blocked,
 			"image_sent":    sentImage,
 			"element_count": len(screen.idMap),
 			"screen":        screen.screenCtx,
 		}
+		if w := liveguard.ZeroElementsWarning(len(screen.idMap), screen.hwnd != 0 && !blocked); w != "" {
+			out["warning"] = w
+			out["next"] = w
+		}
+		return out
 
 	case "click_id":
 		id := argInt(fc.Args, "id")
@@ -380,8 +426,23 @@ func (e *Engine) executeLiveToolCall(
 		stateMu.Unlock()
 		el, ok := screen.idMap[id]
 		if !ok {
-			fmt.Printf(" (#%d nicht gefunden)\n", id)
-			return map[string]any{"ok": false, "error": fmt.Sprintf("UIA-ID #%d nicht im letzten observe_screen — bitte zuerst observe_screen aufrufen", id)}
+			// Never leave the model guessing with a bare error:
+			// capture a fresh snapshot, store it as the valid ID
+			// table and hand it over with the failure.
+			fresh := e.capturePlannerScreenContext(ctx)
+			stateMu.Lock()
+			*lastScreen = fresh
+			stateMu.Unlock()
+			fmt.Printf(" (#%d nicht gefunden, frischer Snapshot: %d Elemente)\n", id, len(fresh.idMap))
+			out := map[string]any{"ok": false,
+				"error":         fmt.Sprintf("UIA-ID #%d existiert nicht mehr. Frischer Snapshot liegt bei — wähle eine ID aus dieser Liste, rate keine ID.", id),
+				"element_count": len(fresh.idMap),
+				"screen":        fresh.screenCtx,
+				"next":          "click_id nur mit einer ID aus dem frischen Snapshot in diesem Ergebnis aufrufen"}
+			if w := liveguard.ZeroElementsWarning(len(fresh.idMap), fresh.hwnd != 0); w != "" {
+				out["warning"] = w
+			}
+			return out
 		}
 		if isUnexpectedDestructiveElement(el.Name, userUtterance) {
 			fmt.Printf(" (#%d %q blockiert — destruktiv)\n", id, el.Name)
@@ -415,6 +476,12 @@ func (e *Engine) executeLiveToolCall(
 			}
 			return out
 		}
+		if e.liveGuard != nil {
+			if j := e.liveGuard.CheckBefore(liveguard.Action{Tool: "click_id", Target: el.Name, X: cx, Y: cy}); j.Verdict == liveguard.WarnStuck {
+				fmt.Printf(" (#%d %q stuck %s)\n", id, el.Name, j.Reason)
+				return stuckToolResult(j)
+			}
+		}
 		fmt.Printf(" (#%d %q -> %d,%d)\n", id, el.Name, cx, cy)
 		res := grounding.GroundResult{
 			ScreenX:    cx,
@@ -427,12 +494,21 @@ func (e *Engine) executeLiveToolCall(
 		if err := e.applyClick(ctx, ep, screen.hwnd, res, btn, nil, 0, 0, t0); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		// The click changed the screen: IDs from before it are stale.
-		stateMu.Lock()
-		*lastScreen = plannerScreenState{}
-		stateMu.Unlock()
-		return map[string]any{"ok": true, "clicked": el.Name, "x": cx, "y": cy,
-			"next": "observe_screen aufrufen, Ergebnis prüfen, erst dann Ziel als erreicht melden oder nächsten Schritt machen"}
+		// Post-action evidence: fresh ID table + did anything change?
+		after, changed, known := e.postActionObserve(ctx, stateMu, lastScreen, screen)
+		if e.liveGuard != nil {
+			e.liveGuard.RecordAfter(liveguard.Action{Tool: "click_id", Target: el.Name, X: cx, Y: cy, Changed: changed, ChangedKnown: known})
+		}
+		out := map[string]any{"ok": true, "clicked": el.Name, "x": cx, "y": cy,
+			"screen_changed": changed, "element_count": len(after.idMap), "screen": after.screenCtx,
+			"next": "Ergebnis im frischen Snapshot prüfen, erst dann Ziel als erreicht melden oder nächsten Schritt mit den neuen IDs machen"}
+		if known && !changed {
+			out["warning"] = "Bildschirm unverändert nach diesem Klick. Kein Fortschritt behaupten. Ziel/Fokus prüfen oder ehrlich melden, dass das Fenster nicht reagiert (evtl. erhöht/UIPI)."
+		}
+		if w := liveguard.ZeroElementsWarning(len(after.idMap), after.hwnd != 0); w != "" {
+			out["warning"] = w
+		}
+		return out
 
 	case "click_target":
 		target := argString(fc.Args, "target")
@@ -442,15 +518,35 @@ func (e *Engine) executeLiveToolCall(
 			return map[string]any{"ok": false, "error": "target fehlt"}
 		}
 		fmt.Printf(" (%q)\n", target)
+		if e.liveGuard != nil {
+			if j := e.liveGuard.CheckBefore(liveguard.Action{Tool: "click_target", Target: target}); j.Verdict == liveguard.WarnStuck {
+				return stuckToolResult(j)
+			}
+		}
+		stateMu.Lock()
+		before := *lastScreen
+		stateMu.Unlock()
+		if before.screenCtx == "" {
+			before = e.capturePlannerScreenContext(ctx)
+		}
 		ep := e.epoch.Load()
 		if err := e.groundAndClick(ctx, ep, target, btn, false, t0); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		stateMu.Lock()
-		*lastScreen = plannerScreenState{}
-		stateMu.Unlock()
-		return map[string]any{"ok": true, "clicked": target,
-			"next": "observe_screen aufrufen, Ergebnis prüfen, erst dann Ziel als erreicht melden oder nächsten Schritt machen"}
+		after, changed, known := e.postActionObserve(ctx, stateMu, lastScreen, before)
+		if e.liveGuard != nil {
+			e.liveGuard.RecordAfter(liveguard.Action{Tool: "click_target", Target: target, Changed: changed, ChangedKnown: known})
+		}
+		out := map[string]any{"ok": true, "clicked": target,
+			"screen_changed": changed, "element_count": len(after.idMap), "screen": after.screenCtx,
+			"next": "Ergebnis im frischen Snapshot prüfen, erst dann Ziel als erreicht melden oder nächsten Schritt machen"}
+		if known && !changed {
+			out["warning"] = "Bildschirm unverändert nach diesem Klick. Kein Fortschritt behaupten. Das Fenster reagiert vermutlich nicht (evtl. erhöht/UIPI/Installer). Nicht denselben Klick wiederholen; ehrlich melden."
+		}
+		if w := liveguard.ZeroElementsWarning(len(after.idMap), after.hwnd != 0); w != "" {
+			out["warning"] = w
+		}
+		return out
 
 	case "open_app":
 		app := argString(fc.Args, "app")
@@ -461,28 +557,45 @@ func (e *Engine) executeLiveToolCall(
 		if e.dryRun.Load() {
 			return map[string]any{"ok": true, "dry_run": true, "app": app}
 		}
-		prevFg, _ := win32.ForegroundSnapshot()
-		msg, err := win32.OpenOrFocusApp(app)
-		if err != nil {
-			return map[string]any{"ok": false, "error": err.Error()}
-		}
-		// Bounded readiness poll so subsequent observe_screen sees the newly activated window.
-		waitUntil := time.Now().Add(900 * time.Millisecond)
-		for time.Now().Before(waitUntil) {
-			if ctx.Err() != nil {
-				break
+		// Verify the foreground window really is the app; "Öffne
+		// Notepad" needed four attempts in the field test because
+		// success was claimed without checking. One retry, then an
+		// honest failure with the actual foreground window.
+		var msg string
+		var fg win32.WindowIdentity
+		verified := false
+		for attempt := 0; attempt < 2 && !verified; attempt++ {
+			m, err := win32.OpenOrFocusApp(app)
+			if err != nil {
+				return map[string]any{"ok": false, "error": err.Error()}
 			}
-			time.Sleep(80 * time.Millisecond)
-			if curFg, _ := win32.ForegroundSnapshot(); curFg.HWND != 0 && curFg.HWND != prevFg.HWND {
-				time.Sleep(100 * time.Millisecond)
-				break
+			msg = m
+			waitUntil := time.Now().Add(1200 * time.Millisecond)
+			for time.Now().Before(waitUntil) {
+				if ctx.Err() != nil {
+					break
+				}
+				fg, _ = win32.ForegroundSnapshot()
+				if fg.HWND != 0 && liveguard.AppForegroundMatch(app, fg.ProcessName, fg.Title) {
+					verified = true
+					break
+				}
+				time.Sleep(80 * time.Millisecond)
 			}
 		}
 		stateMu.Lock()
 		*lastScreen = plannerScreenState{} // invalidate stale UIA IDs from previous app
 		stateMu.Unlock()
+		if !verified {
+			return map[string]any{"ok": false, "verified": false,
+				"error":      fmt.Sprintf("%s wurde gestartet/fokussiert, ist aber nicht im Vordergrund (aktiv: %s — %q). Nicht als geöffnet melden.", app, fg.ProcessName, fg.Title),
+				"foreground": fg.ProcessName + " — " + fg.Title,
+				"next":       "observe_screen aufrufen und prüfen, welches Fenster aktiv ist; ggf. Nutzer um Hilfe bitten statt erneut zu starten"}
+		}
 		e.journal.Record(msg, false)
-		return map[string]any{"ok": true, "result": msg}
+		return map[string]any{"ok": true, "result": msg, "verified": true,
+			"foreground": fg.ProcessName + " — " + fg.Title,
+			"next":       "observe_screen aufrufen, bevor du click_id im neuen Fenster nutzt"}
 
 	case "open_url":
 		rawURL := argString(fc.Args, "url")
@@ -504,7 +617,7 @@ func (e *Engine) executeLiveToolCall(
 
 	case "type_text":
 		text := argString(fc.Args, "text")
-		replacePrev := argBool(fc.Args, "replace_previous")
+		replacePrev := argBool(fc.Args, "replace_previous") || argBool(fc.Args, "replace_all")
 		pressEnter := argBool(fc.Args, "press_enter")
 		fmt.Printf(" (%q, replace=%v)\n", text, replacePrev)
 		if text == "" {
@@ -514,19 +627,28 @@ func (e *Engine) executeLiveToolCall(
 			return map[string]any{"ok": true, "dry_run": true, "text": text}
 		}
 		fgBefore, _ := win32.ForegroundSnapshot()
-		if foc, ferr := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond); ferr == nil && foc.Found && foc.IsPassword {
-			return map[string]any{"ok": false, "error": "Sicherheitsstopp: Fokus liegt auf einem Passwortfeld"}
-		}
-		if replacePrev {
-			if prev, ok := e.getRecentContext(30 * time.Second); ok && prev.WindowHWND != 0 && prev.WindowHWND == fgBefore.HWND {
-				prevRunes := len([]rune(prev.TypedText))
-				if prevRunes > 0 && prevRunes <= 40 {
-					for i := 0; i < prevRunes; i++ {
-						_ = win32.PressHotkey([]string{"backspace"})
-					}
-					time.Sleep(35 * time.Millisecond)
-				}
+		if foc, ferr := win32.DefaultUIA().FocusedElement(ctx, 120*time.Millisecond); ferr == nil && foc.Found {
+			if foc.IsPassword {
+				return map[string]any{"ok": false, "error": "Sicherheitsstopp: Fokus liegt auf einem Passwortfeld"}
 			}
+			// Typing into a Button/Link focus is how the GSC search
+			// text vanished into the closed property list.
+			if !liveguard.EditableControlType(foc.ControlType) {
+				return map[string]any{"ok": false,
+					"error": fmt.Sprintf("Kein Eingabefeld fokussiert (Fokus: %s %q). Text wurde NICHT getippt.", uiaTypeLabel(foc.ControlType), foc.Name),
+					"next":  "observe_screen aufrufen, das Edit/Eingabefeld per click_id fokussieren, dann type_text mit replace_all=true"}
+			}
+		}
+		stateMu.Lock()
+		before := *lastScreen
+		stateMu.Unlock()
+		if replacePrev {
+			// Really clear the field. Backspacing only the last
+			// typed word left "Ru" standing in the field test.
+			_ = win32.PressHotkey([]string{"ctrl", "a"})
+			time.Sleep(35 * time.Millisecond)
+			_ = win32.PressHotkey([]string{"delete"})
+			time.Sleep(35 * time.Millisecond)
 		}
 		if err := win32.TypeText(text, func() bool { return ctx.Err() != nil }); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
@@ -537,7 +659,18 @@ func (e *Engine) executeLiveToolCall(
 		}
 		e.recordActionContext(userUtterance, router.Decision{Kind: router.ActionTypeText, Text: text, Reason: "Live type_text"}, fgBefore.HWND)
 		e.journal.Record("Text getippt", true)
-		return map[string]any{"ok": true, "typed": text}
+		// Auto re-observe: result list / candidates come back with
+		// the tool result instead of costing another model round.
+		after, changed, known := e.postActionObserve(ctx, stateMu, lastScreen, before)
+		candidates := liveguard.CandidatesFor(text, screenElementNames(after), 8)
+		out := map[string]any{"ok": true, "typed": text, "cleared_first": replacePrev,
+			"screen_changed": changed, "element_count": len(after.idMap), "screen": after.screenCtx,
+			"candidates": candidates,
+			"next":       "Ergebnisliste im frischen Snapshot prüfen und den passenden Ergebnistext per click_id klicken; nicht den Toggle daneben"}
+		if known && !changed {
+			out["warning"] = "Bildschirm unverändert nach dem Tippen. Der Text ist vermutlich nicht im Feld angekommen (Fokus/Liste geschlossen). Eingabefeld per click_id fokussieren und mit replace_all=true erneut tippen."
+		}
+		return out
 
 	case "hotkey":
 		keys := argStringSlice(fc.Args, "keys")
@@ -545,9 +678,11 @@ func (e *Engine) executeLiveToolCall(
 		if len(keys) == 0 || len(keys) > 4 {
 			return map[string]any{"ok": false, "error": "ungültige keys"}
 		}
-		joined := strings.ToLower(strings.Join(keys, "+"))
-		if joined == "alt+f4" || joined == "win+r" || joined == "ctrl+alt+del" || joined == "ctrl+alt+delete" {
-			return map[string]any{"ok": false, "error": "riskanter Hotkey blockiert"}
+		policy := liveguard.JudgeHotkey(keys, userUtterance)
+		if !policy.Allowed {
+			fmt.Printf(" (blockiert: %s)\n", policy.Reason)
+			return map[string]any{"ok": false, "verdict": "confirm_required",
+				"reason": policy.Reason, "error": policy.Message, "next": policy.Message}
 		}
 		if e.dryRun.Load() {
 			return map[string]any{"ok": true, "dry_run": true, "keys": keys}
@@ -555,8 +690,9 @@ func (e *Engine) executeLiveToolCall(
 		if err := win32.PressHotkey(keys); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		e.journal.Record(fmt.Sprintf("Hotkey %v", keys), false)
-		return map[string]any{"ok": true, "keys": keys}
+		e.journal.Record(fmt.Sprintf("Hotkey %v (%s)", keys, policy.Reason), false)
+		return map[string]any{"ok": true, "keys": keys, "policy": policy.Reason,
+			"next": "observe_screen aufrufen und Ergebnis prüfen"}
 
 	case "scroll":
 		notches := argInt(fc.Args, "notches")
