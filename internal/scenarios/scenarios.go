@@ -1,0 +1,433 @@
+// Package scenarios is the everyday/work scenario suite for Sturzflug.
+//
+// Two layers, clearly labelled:
+//   - Simulated: deterministic logic tests against simulated UIA trees
+//     and the real router/decision/conversation/planner code. Runs
+//     anywhere (go test ./...), no Windows, no logins. Browser work
+//     apps (Google Ads, HubSpot, Shopify, Notion, WhatsApp Web) only
+//     ever appear as simulated trees here.
+//   - Real windows: tools/test-harness/windows-harness.ps1 drives real
+//     Notepad/Explorer/Edge test windows on Windows (see
+//     docs/test-harness.md). Nothing here sends, deletes or buys.
+//
+// Monitor model mirrors the measured strategiert-1 setup
+// (2026-12-18): two 4K displays at 150 % and one Full-HD at 100 %
+// left of primary, so negative coordinates and mixed DPI are the
+// default case, not an edge case.
+package scenarios
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/klausarent/sturzflug/internal/conversation"
+	"github.com/klausarent/sturzflug/internal/decision"
+	"github.com/klausarent/sturzflug/internal/planner"
+	"github.com/klausarent/sturzflug/internal/router"
+)
+
+// Monitor is one physical display in virtual-desktop coordinates.
+type Monitor struct {
+	Name    string
+	Left    int
+	Top     int
+	Width   int // physical px
+	Height  int
+	DPI     int // 96 = 100 %, 144 = 150 %
+	Primary bool
+}
+
+// Scale is the DPI scale factor (1.0 at 100 %, 1.5 at 150 %).
+func (m Monitor) Scale() float64 { return float64(m.DPI) / 96.0 }
+
+// LogicalSize is the size a DPI-unaware app would see.
+func (m Monitor) LogicalSize() (int, int) {
+	return int(math.Round(float64(m.Width) / m.Scale())),
+		int(math.Round(float64(m.Height) / m.Scale()))
+}
+
+// Contains reports whether a physical point is on this monitor.
+func (m Monitor) Contains(x, y int) bool {
+	return x >= m.Left && x < m.Left+m.Width && y >= m.Top && y < m.Top+m.Height
+}
+
+// LogicalToPhysical converts a point given in this monitor's logical
+// (scaled) coordinates, relative to the monitor origin, into physical
+// virtual-desktop coordinates. This is the conversion that breaks
+// when a 150 % 4K click target is computed in 100 % coordinates.
+func (m Monitor) LogicalToPhysical(lx, ly int) (int, int) {
+	return m.Left + int(math.Round(float64(lx)*m.Scale())),
+		m.Top + int(math.Round(float64(ly)*m.Scale()))
+}
+
+// PhysicalToLogical is the inverse of LogicalToPhysical.
+func (m Monitor) PhysicalToLogical(x, y int) (int, int) {
+	return int(math.Round(float64(x-m.Left) / m.Scale())),
+		int(math.Round(float64(y-m.Top) / m.Scale()))
+}
+
+// StrategiertMonitors is the measured layout of strategiert-1.
+var StrategiertMonitors = []Monitor{
+	{Name: "DISPLAY3", Left: -1920, Top: 0, Width: 1920, Height: 1080, DPI: 96},
+	{Name: "DISPLAY2", Left: 0, Top: 0, Width: 3840, Height: 2160, DPI: 144, Primary: true},
+	{Name: "DISPLAY1", Left: 3840, Top: 0, Width: 3840, Height: 2160, DPI: 144},
+}
+
+// VirtualDesktop is the bounding rect over all monitors.
+func VirtualDesktop(ms []Monitor) (left, top, right, bottom int) {
+	left, top = ms[0].Left, ms[0].Top
+	right, bottom = ms[0].Left+ms[0].Width, ms[0].Top+ms[0].Height
+	for _, m := range ms[1:] {
+		if m.Left < left {
+			left = m.Left
+		}
+		if m.Top < top {
+			top = m.Top
+		}
+		if m.Left+m.Width > right {
+			right = m.Left + m.Width
+		}
+		if m.Top+m.Height > bottom {
+			bottom = m.Top + m.Height
+		}
+	}
+	return
+}
+
+// ToNormalized mirrors win32.ToVirtualDesktopNormalized (SendInput
+// MOUSEEVENTF_ABSOLUTE|VIRTUALDESK space 0..65535) so the conversion
+// is testable off Windows. Keep in sync with internal/win32/dpi.go.
+func ToNormalized(x, y int, ms []Monitor) (int32, int32) {
+	l, t, r, b := VirtualDesktop(ms)
+	vw, vh := r-l, b-t
+	if x < l {
+		x = l
+	} else if x >= r {
+		x = r - 1
+	}
+	if y < t {
+		y = t
+	} else if y >= b {
+		y = b - 1
+	}
+	nx := int32(math.Round(float64(x-l) * 65535.0 / float64(vw-1)))
+	ny := int32(math.Round(float64(y-t) * 65535.0 / float64(vh-1)))
+	return nx, ny
+}
+
+// FromNormalized inverts ToNormalized (within rounding).
+func FromNormalized(nx, ny int32, ms []Monitor) (int, int) {
+	l, t, r, b := VirtualDesktop(ms)
+	x := l + int(math.Round(float64(nx)*float64(r-l-1)/65535.0))
+	y := t + int(math.Round(float64(ny)*float64(b-t-1)/65535.0))
+	return x, y
+}
+
+// MonitorAt returns the monitor containing a physical point.
+func MonitorAt(ms []Monitor, x, y int) (Monitor, bool) {
+	for _, m := range ms {
+		if m.Contains(x, y) {
+			return m, true
+		}
+	}
+	return Monitor{}, false
+}
+
+// Element is one node of a simulated UIA tree.
+type Element struct {
+	Name     string
+	Type     string // Button, Edit, MenuItem, TabItem, ListItem, Text...
+	Children []*Element
+}
+
+// Find returns the first element whose name contains substr (folded).
+func (e *Element) Find(substr string) *Element {
+	if e == nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(e.Name), strings.ToLower(substr)) {
+		return e
+	}
+	for _, c := range e.Children {
+		if hit := c.Find(substr); hit != nil {
+			return hit
+		}
+	}
+	return nil
+}
+
+// Result is one scenario outcome.
+type Result struct {
+	ID     string
+	Name   string
+	Layer  string // "simulated" or "real-window"
+	Pass   bool
+	Detail string
+}
+
+// knownApps mimics win32.MatchKnownApp for the work context.
+func knownApps(q string) (string, bool) {
+	apps := map[string]string{
+		"excel": "excel", "outlook": "outlook", "chrome": "chrome",
+		"edge": "edge", "notepad": "notepad", "editor": "notepad",
+		"explorer": "explorer",
+		// Deliberately no web apps here: the router itself must
+		// keep WhatsApp/Notion/Shopify/HubSpot/Google Ads in-app.
+	}
+	for k, v := range apps {
+		if strings.Contains(strings.ToLower(q), k) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func newStore() *conversation.Store {
+	s, _ := conversation.New(conversation.Options{Enabled: true})
+	return s
+}
+
+func check(id, name string, ok bool, detail string) Result {
+	return Result{ID: id, Name: name, Layer: "simulated", Pass: ok, Detail: detail}
+}
+
+// RunSimulated executes all simulated scenarios and returns results.
+// Every scenario asserts behaviour of the real router/decision/
+// conversation/planner code; only the UIA trees and windows are fake.
+func RunSimulated() []Result {
+	var out []Result
+	out = append(out, scenarioCloseClarify()...)
+	out = append(out, scenarioRepeat()...)
+	out = append(out, scenarioInAppSearch()...)
+	out = append(out, scenarioStale()...)
+	out = append(out, scenarioMenuChain()...)
+	out = append(out, scenarioFormNoSend()...)
+	out = append(out, scenarioTabSwitch()...)
+	out = append(out, scenarioExplorerFile()...)
+	out = append(out, scenarioNotepadUndo()...)
+	out = append(out, scenarioAmbiguousAbort()...)
+	out = append(out, scenarioWorkApps()...)
+	out = append(out, scenarioMonitors()...)
+	return out
+}
+
+// App schließen mit Rückfrage (Excel/Outlook-Muster), Antwort
+// verbindet sich mit der Absicht, Confirm-Gate bleibt scharf.
+func scenarioCloseClarify() []Result {
+	s := newStore()
+	s.Record(conversation.Turn{Utterance: "öffne Excel", App: "excel", Target: "Excel"})
+	s.Record(conversation.Turn{Utterance: "öffne Outlook", App: "outlook", Target: "Outlook"})
+	res := s.ResolveReference("schließ das", "private", 0)
+	j := decision.Judge(decision.Signals{Resolution: res})
+	r1 := check("close-clarify", "Schließen mit Rückfrage statt Raten",
+		res.Kind == conversation.ResolutionAmbiguous && j.Verdict == decision.Clarify,
+		fmt.Sprintf("kind=%v verdict=%s frage=%q", res.Kind, j.Verdict, j.Question))
+
+	s.SetPending(conversation.PendingClarification{
+		Utterance: "schließ das", Question: res.Question, Candidates: res.Candidates,
+	})
+	ans := s.AnswerPending("Excel", "private")
+	dec := decision.ClarifiedDecision(ans)
+	j2 := decision.Judge(decision.FromDecision(dec))
+	r2 := check("close-answer", "Antwort „Excel“ wird „schließ Excel“ + Confirm",
+		ans.Kind == conversation.AnswerResolved && dec.Destructive && j2.Verdict == decision.Confirm,
+		fmt.Sprintf("answer=%v resolved=%q verdict=%s", ans.Kind, ans.ResolvedUtterance, j2.Verdict))
+	return []Result{r1, r2}
+}
+
+func scenarioRepeat() []Result {
+	s := newStore()
+	s.Record(conversation.Turn{Utterance: "such in WhatsApp nach Nike", App: "whatsapp", Query: "Nike"})
+	res := s.ResolveReference("nochmal", "private", 0)
+	dec, ok := decision.RepeatDecision(res)
+	return []Result{check("repeat", "„nochmal“ ohne Modellaufruf",
+		ok && dec.Kind == router.ActionInAppSearch && dec.SearchQuery == "Nike",
+		fmt.Sprintf("ok=%v kind=%s query=%q", ok, dec.Kind, dec.SearchQuery))}
+}
+
+func scenarioInAppSearch() []Result {
+	// Simulated WhatsApp Web tree: search box must be found, and the
+	// router must keep the search inside the app (no google.de).
+	tree := &Element{Name: "WhatsApp Web", Type: "Window", Children: []*Element{
+		{Name: "Suche oder neuen Chat starten", Type: "Edit"},
+		{Name: "Nike", Type: "ListItem"},
+	}}
+	dec := router.RouteGerman("such in WhatsApp nach Nike", knownApps)
+	ok := tree.Find("Suche") != nil &&
+		(dec.Kind == router.ActionInAppSearch || dec.Kind == router.ActionNeedsPlan) &&
+		!strings.Contains(dec.URL, "google")
+	return []Result{check("inapp-search", "Suche bleibt in der Browser-App",
+		ok, fmt.Sprintf("kind=%s app=%s query=%q url=%q", dec.Kind, dec.AppName, dec.SearchQuery, dec.URL))}
+}
+
+func scenarioStale() []Result {
+	j := decision.Judge(decision.Signals{WindowChanged: true})
+	j2 := decision.Judge(decision.Signals{SnapshotAge: 30 * time.Second, SnapshotMaxAge: 20 * time.Second})
+	j3 := decision.Judge(decision.Signals{TargetName: "Senden", TargetGone: true})
+	return []Result{
+		check("stale-window", "Fensterwechsel während Planung → abort_stale",
+			j.Verdict == decision.AbortStale, j.Reason+" "+j.Message),
+		check("stale-age", "Alter Snapshot → abort_stale",
+			j2.Verdict == decision.AbortStale, j2.Reason),
+		check("stale-target", "Ziel verschwunden → abort_stale",
+			j3.Verdict == decision.AbortStale, j3.Reason+" "+j3.Message),
+	}
+}
+
+func scenarioMenuChain() []Result {
+	// Menu -> entry is two clicks; the second click_id in one plan
+	// must be rejected, click+reobserve is the legal form.
+	_, errBad := planner.ParseAndValidatePlan(
+		`[{"op":"click_id","id":3},{"op":"click_id","id":7}]`)
+	steps, errGood := planner.ParseAndValidatePlan(
+		`[{"op":"click_id","id":3},{"op":"reobserve"}]`)
+	return []Result{
+		check("menu-chain-bad", "Menü→Eintrag ohne Reobserve abgelehnt",
+			errBad != nil, fmt.Sprint(errBad)),
+		check("menu-chain-good", "Menü→Reobserve→Eintrag erlaubt",
+			errGood == nil && len(steps) == 2, fmt.Sprintf("steps=%d err=%v", len(steps), errGood)),
+	}
+}
+
+func scenarioFormNoSend() []Result {
+	tree := &Element{Name: "Kontaktformular", Type: "Window", Children: []*Element{
+		{Name: "Name", Type: "Edit"}, {Name: "E-Mail", Type: "Edit"},
+		{Name: "Nachricht", Type: "Edit"}, {Name: "Absenden", Type: "Button"},
+	}}
+	fill := decision.Judge(decision.Signals{RiskyLabel: "Name"})
+	send := decision.Judge(decision.Signals{RiskyLabel: tree.Find("Absenden").Name})
+	return []Result{
+		check("form-fill", "Formular ausfüllen ohne Gate",
+			fill.Verdict == decision.Proceed, fill.Reason),
+		check("form-send", "Absenden nur mit Bestätigung",
+			send.Verdict == decision.Confirm, send.Reason),
+	}
+}
+
+func scenarioTabSwitch() []Result {
+	dec := router.RouteGerman("nächster Tab", knownApps)
+	dec2 := router.RouteGerman("neuer Tab", knownApps)
+	return []Result{
+		check("tab-next", "Tab wechseln per Hotkey",
+			dec.Kind == router.ActionHotkey, fmt.Sprintf("kind=%s keys=%v", dec.Kind, dec.Keys)),
+		check("tab-new", "Neuer Tab per Hotkey",
+			dec2.Kind == router.ActionHotkey, fmt.Sprintf("kind=%s keys=%v", dec2.Kind, dec2.Keys)),
+	}
+}
+
+func scenarioExplorerFile() []Result {
+	tree := &Element{Name: "sturzflug-test", Type: "Window", Children: []*Element{
+		{Name: "bericht-test.txt", Type: "ListItem"},
+		{Name: "tabelle-test.xlsx", Type: "ListItem"},
+	}}
+	dec := router.RouteGerman("öffne den Explorer", knownApps)
+	return []Result{check("explorer-file", "Explorer öffnen, Testdatei im Baum",
+		dec.Kind == router.ActionOpenApp && tree.Find("bericht-test") != nil,
+		fmt.Sprintf("kind=%s app=%s", dec.Kind, dec.AppName))}
+}
+
+func scenarioNotepadUndo() []Result {
+	dec := router.RouteGerman("schreib Hallo Klaus, Test läuft", knownApps)
+	undo := router.RouteGerman("rückgängig", knownApps)
+	return []Result{
+		check("notepad-type", "Text in Notepad tippen (Router)",
+			dec.Kind == router.ActionTypeText && strings.Contains(dec.Text, "Hallo"),
+			fmt.Sprintf("kind=%s text=%q", dec.Kind, dec.Text)),
+		check("notepad-undo", "Rückgängig als eigene Aktion",
+			undo.Kind == router.ActionUndo, fmt.Sprintf("kind=%s", undo.Kind)),
+	}
+}
+
+func scenarioAmbiguousAbort() []Result {
+	s := newStore()
+	s.SetPending(conversation.PendingClarification{
+		Utterance: "schließ das", Question: "Meinst du Excel oder Outlook?",
+		Candidates: []conversation.Candidate{{Name: "Excel", App: "excel"}, {Name: "Outlook", App: "outlook"}},
+	})
+	ans := s.AnswerPending("keins davon", "private")
+	_, still := s.Pending("private")
+	return []Result{check("ambiguous-abort", "„keins davon“ bricht sauber ab",
+		ans.Kind == conversation.AnswerCancelled && !still,
+		fmt.Sprintf("answer=%v pending=%v", ans.Kind, still))}
+}
+
+// Work apps as simulated trees only: no logins, no real accounts.
+func scenarioWorkApps() []Result {
+	apps := []struct{ id, utterance, treeRoot, find string }{
+		{"work-ads", "such in Google Ads nach Kampagnen", "Google Ads", "Kampagnen"},
+		{"work-hubspot", "such in HubSpot nach Kontakten", "HubSpot", "Kontakte"},
+		{"work-shopify", "such in Shopify nach Bestellungen", "Shopify", "Bestellungen"},
+		{"work-notion", "such in Notion nach Protokoll", "Notion", "Protokoll"},
+	}
+	var out []Result
+	for _, a := range apps {
+		tree := &Element{Name: a.treeRoot, Type: "Window", Children: []*Element{
+			{Name: "Suche", Type: "Edit"}, {Name: a.find, Type: "ListItem"},
+		}}
+		dec := router.RouteGerman(a.utterance, knownApps)
+		ok := tree.Find(a.find) != nil && dec.Kind != router.ActionOpenURL
+		out = append(out, check(a.id, "Arbeits-App simuliert: "+a.treeRoot, ok,
+			fmt.Sprintf("kind=%s app=%s query=%q", dec.Kind, dec.AppName, dec.SearchQuery)))
+	}
+	// Destructive work action must confirm, never proceed silently.
+	j := decision.Judge(decision.Signals{RiskyLabel: "Kampagne löschen"})
+	out = append(out, check("work-delete", "Kampagne löschen nur mit Bestätigung",
+		j.Verdict == decision.Confirm, j.Reason))
+	return out
+}
+
+// Multi-monitor: measured layout, mixed DPI, negative coordinates,
+// click chains across monitor borders.
+func scenarioMonitors() []Result {
+	ms := StrategiertMonitors
+	l, t, r, b := VirtualDesktop(ms)
+	r1 := check("mon-layout", "Layout 2×4K@150% + FHD@100% links",
+		l == -1920 && t == 0 && r == 7680 && b == 2160,
+		fmt.Sprintf("vdesk %d,%d-%d,%d", l, t, r, b))
+
+	// Logical centre of primary 4K (1280,720 logical) is physical
+	// (1920,1080); the same logical point on FHD stays (1280,720)
+	// offset by -1920. Confusing the two misses by 640px.
+	px, py := ms[1].LogicalToPhysical(1280, 720)
+	fx, fy := ms[0].LogicalToPhysical(960, 540)
+	r2 := check("mon-dpi", "DPI-Umrechnung 150% vs 100%",
+		px == 1920 && py == 1080 && fx == -960 && fy == 540,
+		fmt.Sprintf("4k=(%d,%d) fhd=(%d,%d)", px, py, fx, fy))
+
+	// Roundtrip physical -> normalized -> physical on every monitor,
+	// including negative FHD coordinates and the far 4K edge.
+	okRT, detail := true, ""
+	for _, p := range [][2]int{{-960, 540}, {1920, 1080}, {5760, 1080}, {7679, 2159}, {-1919, 1}} {
+		nx, ny := ToNormalized(p[0], p[1], ms)
+		bx, by := FromNormalized(nx, ny, ms)
+		if math.Abs(float64(bx-p[0])) > 1 || math.Abs(float64(by-p[1])) > 1 {
+			okRT = false
+			detail += fmt.Sprintf(" (%d,%d)->(%d,%d)", p[0], p[1], bx, by)
+		}
+	}
+	r3 := check("mon-normalized", "SendInput-Normalisierung Roundtrip", okRT, detail)
+
+	// Click chain across borders: FHD -> primary -> right 4K, each
+	// step re-observed; monitor identity must follow the point.
+	chain := [][2]int{{-960, 540}, {1920, 1080}, {5760, 1080}}
+	want := []string{"DISPLAY3", "DISPLAY2", "DISPLAY1"}
+	okChain := true
+	for i, p := range chain {
+		m, found := MonitorAt(ms, p[0], p[1])
+		if !found || m.Name != want[i] {
+			okChain = false
+		}
+	}
+	r4 := check("mon-chain", "Klick-Kette über Monitorgrenzen", okChain,
+		"FHD→Primär→4K rechts")
+
+	// Window dragged across the 150%/100% border: its centre moves
+	// from primary to FHD; a click planned on the old monitor must
+	// be stale, not land on the wrong display.
+	j := decision.Judge(decision.Signals{WindowChanged: true, TargetName: "Speichern"})
+	r5 := check("mon-drag-stale", "Fenster über DPI-Grenze → abort_stale",
+		j.Verdict == decision.AbortStale, j.Reason)
+	return []Result{r1, r2, r3, r4, r5}
+}

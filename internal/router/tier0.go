@@ -92,6 +92,14 @@ var knownDirectUITargets = map[string]bool{
 	"anmelden": true, "speichern": true, "minimieren": true, "maximieren": true,
 }
 
+// webApps are browser work apps searched in-app, never via google.de.
+var webApps = map[string]bool{
+	"whatsapp": true, "notion": true, "shopify": true, "hubspot": true,
+	"google ads": true, "google analytics": true, "analytics": true,
+	"search console": true, "google search console": true,
+	"gmail": true, "slack": true, "linkedin": true,
+}
+
 var destructiveHints = []string{
 	"löschen", "lösche", "loeschen", "loesche", "entfernen", "entferne",
 	"formatieren", "formatiere", "deinstallieren",
@@ -360,6 +368,10 @@ func matchScrollOrHotkeyDE(norm string) (Decision, bool) {
 		return Decision{Kind: ActionHotkey, Keys: []string{"ctrl", "t"}, Reason: "Tier-0 Neuer Tab"}, true
 	case "tab schließen", "tab schliessen", "tab zu", "diesen tab schließen":
 		return Decision{Kind: ActionHotkey, Keys: []string{"ctrl", "w"}, Reason: "Tier-0 Tab schließen"}, true
+	case "nächster tab", "naechster tab", "tab wechseln", "ein tab weiter", "tab weiter":
+		return Decision{Kind: ActionHotkey, Keys: []string{"ctrl", "tab"}, Reason: "Tier-0 Nächster Tab"}, true
+	case "vorheriger tab", "letzter tab", "ein tab zurück", "tab zurück":
+		return Decision{Kind: ActionHotkey, Keys: []string{"ctrl", "shift", "tab"}, Reason: "Tier-0 Vorheriger Tab"}, true
 	case "tab wiederherstellen", "geschlossenen tab öffnen":
 		return Decision{Kind: ActionHotkey, Keys: []string{"ctrl", "shift", "t"}, Reason: "Tier-0 Tab wiederherstellen"}, true
 	case "zurück", "zurueck", "seite zurück", "eine seite zurück":
@@ -507,9 +519,24 @@ func matchInAppSearchDE(norm string, matchKnownApp func(string) (string, bool)) 
 		}
 		cleanedApp := cleanArticle(strings.TrimSpace(appCandidate))
 		// Do not hijack web search engines like "in YouTube" / "in Google" / "in Amazon".
+		// But "in Google Ads/Analytics/Search Console" is a web app,
+		// not the search engine: without this, reSearch swallows it
+		// as a google.de query ("ads nach kampagnen").
 		switch strings.ToLower(cleanedApp) {
 		case "google", "youtube", "amazon", "wikipedia", "github":
 			return Decision{}, false
+		}
+		// Known browser work apps are searched inside the app even
+		// though they are not Windows apps MatchKnownApp can launch.
+		if webApps[strings.ToLower(cleanedApp)] {
+			// Screen-aware planner, not Tier-0: it sees the live
+			// UIA tree and clicks the app's own search box. The
+			// point here is only to never fall through to google.de.
+			return Decision{
+				Kind:   ActionNeedsPlan,
+				Text:   fmt.Sprintf("suche in %s nach %s", cleanedApp, query),
+				Reason: "WebApp-Suche -> Screen-Aware Planer (" + cleanedApp + ")",
+			}, true
 		}
 		if matchKnownApp != nil {
 			if canonical, ok := matchKnownApp(cleanedApp); ok {
