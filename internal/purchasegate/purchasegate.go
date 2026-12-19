@@ -5,7 +5,7 @@
 //   - In den Warenkorb legen ist erlaubt (reversibel).
 //   - Kaufabschluss („Jetzt kaufen“, „Kostenpflichtig bestellen“,
 //     „Zahlungspflichtig …“) braucht immer eine Bestätigung.
-//   - Oberhalb der einstellbaren Schwelle (Config
+//   - Ab der einstellbaren Schwelle (Config
 //     PurchaseThresholdEUR, Standard 50 €) nur mit ausdrücklicher
 //     App-Bestätigung — die Schwelle ist Einstellung, kein
 //     Modell-Urteil.
@@ -90,12 +90,18 @@ func Judge(label, screenText string, thresholdEUR float64) Verdict {
 	case Checkout:
 		amount, known := ParseAmountEUR(screenText)
 		v := Verdict{AmountEUR: amount, AmountKnown: known}
+		if thresholdEUR <= 0 {
+			thresholdEUR = 50 // fail-safe: Schwelle nie versehentlich aus
+		}
 		switch {
 		case !known:
-			v.Reason = "Kaufabschluss ohne lesbaren Betrag: Bestätigung nötig, Betrag wird nicht geraten"
-		case thresholdEUR > 0 && amount > thresholdEUR:
+			// Unbekannter Betrag kann über der Schwelle liegen:
+			// App-Bestätigung statt geratenem Sprach-Ja.
 			v.NeedsAppOK = true
-			v.Reason = fmt.Sprintf("Kauf über %.2f € liegt über der eingestellten Schwelle %.2f €: ausdrückliche App-Bestätigung nötig", amount, thresholdEUR)
+			v.Reason = "Kaufabschluss ohne lesbaren Betrag: App-Bestätigung nötig, Betrag wird nicht geraten"
+		case amount >= thresholdEUR:
+			v.NeedsAppOK = true
+			v.Reason = fmt.Sprintf("Kauf über %.2f € erreicht die eingestellte Schwelle %.2f €: ausdrückliche App-Bestätigung nötig", amount, thresholdEUR)
 		default:
 			v.Reason = fmt.Sprintf("Kaufabschluss über %.2f €: Bestätigung nötig", amount)
 		}

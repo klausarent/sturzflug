@@ -89,6 +89,13 @@ type Config struct {
 	// Entscheidung; das Gate-Verhalten folgt in M3).
 	PurchaseThresholdEUR float64 `json:"purchase_threshold_eur"` // default 50
 
+	// FeedbackMode: "overlay", "tts" or "both" (default: overlay
+	// always, tone for questions/confirmations/errors).
+	FeedbackMode string `json:"feedback_mode,omitempty"`
+	// EnrollmentKeepAudio: keep enrollment reference audio locally
+	// (default true, deletable any time; Klaus: egal, Standard an).
+	EnrollmentKeepAudio bool `json:"enrollment_keep_audio"`
+
 	// Execution & UX
 	WakeMode        bool   `json:"wake_mode"` // true = hands-free wake word ("Luno"), false = F9 PTT only
 	WakeWord        string `json:"wake_word"` // default "luno"
@@ -139,6 +146,8 @@ func Default() Config {
 		SpeakerGatePassThreshold: 0.35,
 		SpeakerGateDropThreshold: 0.15,
 		PurchaseThresholdEUR:     50,
+		FeedbackMode:             "both",
+		EnrollmentKeepAudio:      true,
 		WakeMode:                 true,
 		WakeWord:                 "luno",
 		DryRun:                   false,
@@ -403,8 +412,14 @@ func Load(customPath string) (Config, error) {
 	if cfg.SpeakerGateDropThreshold <= 0 || cfg.SpeakerGateDropThreshold >= cfg.SpeakerGatePassThreshold {
 		cfg.SpeakerGateDropThreshold = def.SpeakerGateDropThreshold
 	}
-	if cfg.PurchaseThresholdEUR < 0 {
+	if cfg.PurchaseThresholdEUR <= 0 {
 		cfg.PurchaseThresholdEUR = def.PurchaseThresholdEUR
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.FeedbackMode)) {
+	case "overlay", "tts", "both":
+		cfg.FeedbackMode = strings.ToLower(strings.TrimSpace(cfg.FeedbackMode))
+	default:
+		cfg.FeedbackMode = def.FeedbackMode
 	}
 
 	return cfg, nil
