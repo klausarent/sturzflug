@@ -96,7 +96,9 @@ func cleanTask(s string) string {
 	if s == "" {
 		return s
 	}
-	return strings.ToUpper(s[:1]) + s[1:]
+	r := []rune(s)
+	r[0] = []rune(strings.ToUpper(string(r[0])))[0]
+	return string(r)
 }
 
 func taskQuestion(task, when string) string {
@@ -108,10 +110,11 @@ func taskQuestion(task, when string) string {
 
 // Note ist ein offener Punkt im Store.
 type Note struct {
-	Task string    `json:"task"`
-	When string    `json:"when,omitempty"`
-	At   time.Time `json:"at"`
-	Done bool      `json:"done,omitempty"`
+	Task   string    `json:"task"`
+	When   string    `json:"when,omitempty"`
+	At     time.Time `json:"at"`
+	Done   bool      `json:"done,omitempty"`
+	Paused bool      `json:"paused,omitempty"` // I-07: Unterbrechung
 }
 
 // Store hält offene Punkte (I-09/I-10), JSON neben der Config.
@@ -202,6 +205,9 @@ func (s *Store) Summary(now time.Time) string {
 		fmt.Fprintf(&b, "\n- %s", n.Task)
 		if n.When != "" {
 			fmt.Fprintf(&b, " (%s)", n.When)
+		}
+		if n.Paused {
+			fmt.Fprintf(&b, " (pausiert)")
 		}
 		fmt.Fprintf(&b, " — gemerkt %s", n.At.Format("02.01. 15:04"))
 	}

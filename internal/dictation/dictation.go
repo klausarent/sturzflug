@@ -78,19 +78,23 @@ type Event struct {
 // Session ist ein laufendes Diktat an ein Ziel (App/Feld-Bezeichnung
 // nur als Kontext, die Maschine führt nichts aus).
 type Session struct {
-	active  bool
-	target  string
-	text    string // gesamter bisheriger Diktattext
-	emitted int    // Runen davon, die schon im Zielfeld stehen (Sync-Stand)
+	active    bool
+	suspended bool // D-10: Unterbrechung für eine Rückfrage
+	target    string
+	text      string // gesamter bisheriger Diktattext
+	emitted   int    // Runen davon, die schon im Zielfeld stehen (Sync-Stand)
+	resync    bool   // D-09: Änderung mitten im Text, Feld komplett ersetzen
 }
 
 // Start beginnt ein Diktat. target ist ein freier Kontextname
 // (z. B. „Claude“, „Codex“, „Chatbox“).
 func (s *Session) Start(target string) {
 	s.active = true
+	s.suspended = false
 	s.target = target
 	s.text = ""
 	s.emitted = 0
+	s.resync = false
 }
 
 // startPattern erkennt den Diktat-Start am Äußerungsanfang:
@@ -122,6 +126,14 @@ func ParseStart(sentence string) (target, rest string, ok bool) {
 // synchronisiert.
 func (s *Session) Sync() (appendText string, deleteRunes int) {
 	cur := []rune(s.text)
+	if s.resync {
+		// Ersetzung mitten im Text (D-09): Feldinhalt komplett
+		// austauschen statt Suffix-Differenz.
+		s.resync = false
+		deleteRunes = s.emitted
+		s.emitted = len(cur)
+		return s.text, deleteRunes
+	}
 	switch {
 	case len(cur) > s.emitted:
 		appendText = string(cur[s.emitted:])
@@ -193,7 +205,7 @@ func splitClauses(segment string) []string {
 // Reihenfolge. Besteht das Segment vollständig aus Steuerphrasen,
 // werden sie der Reihe nach ausgeführt; sonst ist das Segment Text.
 func (s *Session) Feed(segment string) []Event {
-	if !s.active {
+	if !s.active || s.suspended {
 		return []Event{{Kind: Ignored}}
 	}
 	clauses := splitClauses(segment)
@@ -338,7 +350,7 @@ func FormatText(segment string) string {
 		}
 		out = append(out, raw)
 	}
-	joined := strings.Join(out, " ")
+	joined := FormatNumbersDE(strings.Join(out, " "))
 	joined = strings.ReplaceAll(joined, "\n ", "\n")
 	joined = strings.ReplaceAll(joined, "\n\n ", "\n\n")
 	return capitalizeSentences(joined)
@@ -416,8 +428,8 @@ func capitalizeSentences(s string) string {
 	runes := []rune(s)
 	capNext := true
 	for i, r := range runes {
-		if capNext && r >= 'a' && r <= 'z' {
-			runes[i] = r - 'a' + 'A'
+		if capNext && ((r >= 'a' && r <= 'z') || r == 'ä' || r == 'ö' || r == 'ü') {
+			runes[i] = []rune(strings.ToUpper(string(r)))[0]
 			capNext = false
 			continue
 		}
