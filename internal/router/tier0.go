@@ -66,7 +66,7 @@ var knownSites = map[string]string{
 }
 
 var (
-	reDictate  = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
+	reDictate  = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s*[:\-]?\s+(?:bitte\s+)?(.+)$`)
 	reNoAction = regexp.MustCompile(`(?i)^(?:was|wo|wer|wie|warum|wozu|welch[a-z]*)\b|\b(?:nicht|kein(?:e|en|er|em|es)?|niemals|auf\s+keinen\s+fall)\b`)
 	// Lautes Nachdenken / Aufgabe ohne Auftrag (Katalog I-01 bis I-04):
 	// „Vielleicht sollte ich …“, „Ich muss noch …“, „Ich überlege …“
