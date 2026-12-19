@@ -81,6 +81,9 @@ func DecodeWAV(data []byte) (*Audio, error) {
 		return nil, fmt.Errorf("keine Audiodaten")
 	}
 	frames := len(pcm) / (2 * channels)
+	if frames == 0 {
+		return nil, fmt.Errorf("keine vollständigen Samples")
+	}
 	mono := make([]int16, frames)
 	for i := 0; i < frames; i++ {
 		sum := 0
@@ -90,6 +93,9 @@ func DecodeWAV(data []byte) (*Audio, error) {
 		mono[i] = int16(sum / channels)
 	}
 	samples := resampleLinear(mono, rate, TargetRate)
+	if len(samples) == 0 {
+		return nil, fmt.Errorf("Audio zu kurz für 16 kHz")
+	}
 	peak := 0.0
 	for _, s := range samples {
 		if v := math.Abs(float64(s)) / 32768.0; v > peak {

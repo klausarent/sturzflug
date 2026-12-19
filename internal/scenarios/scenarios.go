@@ -219,6 +219,7 @@ func RunSimulated() []Result {
 	out = append(out, scenarioCodexPR6()...)
 	out = append(out, scenarioVoicePathM1()...)
 	out = append(out, scenarioCatalogNight()...)
+	out = append(out, scenarioCatalogNight2()...)
 	return out
 }
 

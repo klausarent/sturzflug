@@ -66,8 +66,15 @@ var knownSites = map[string]string{
 }
 
 var (
-	reDictate          = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
-	reNoAction         = regexp.MustCompile(`(?i)^(?:was|wo|wer|wie|warum|wozu|welch[a-z]*)\b|\b(?:nicht|kein(?:e|en|er|em|es)?|niemals|auf\s+keinen\s+fall)\b`)
+	reDictate  = regexp.MustCompile(`(?i)^(?:schreib(?:e|en)?|tipp(?:e|en)?|diktier(?:e|en)?|gib\s+ein)\s+(?:bitte\s+)?(.+)$`)
+	reNoAction = regexp.MustCompile(`(?i)^(?:was|wo|wer|wie|warum|wozu|welch[a-z]*)\b|\b(?:nicht|kein(?:e|en|er|em|es)?|niemals|auf\s+keinen\s+fall)\b`)
+	// Lautes Nachdenken / Aufgabe ohne Auftrag (Katalog I-01 bis I-04):
+	// „Vielleicht sollte ich …“, „Ich muss noch …“, „Ich überlege …“
+	// sind Gedanken, keine Befehle — der Planer darf daraus keine
+	// Aktion machen. Enthält der Satz einen direkten Imperativ an
+	// Luno („vielleicht öffne mal Chrome“), greift die Regel nicht.
+	reMusing           = regexp.MustCompile(`(?i)^(?:vielleicht\s+(?:sollte|müsste|muesste|könnte|koennte|wäre|waere|ist|war)\s+(?:ich|man|wir)|ich\s+(?:überlege|ueberlege|denke|frage\s+mich|muss\s+noch|müsste|muesste|sollte|könnte|koennte|wollte\s+noch)|man\s+(?:müsste|muesste|sollte|könnte|koennte)|eigentlich\s+(?:sollte|müsste|muesste|wollte)\s+ich)\b`)
+	reDirectImperative = regexp.MustCompile(`(?i)\b(?:öffne|oeffne|klick|schreib|mach\s+mal|starte|zeig\s+mir|such\s+mal)\b`)
 	reInlineFix        = regexp.MustCompile(`(?i)^(.+?)\s*[,–—-]?\s+(?:nein|nee|ne)[,\s]+\s*(?:ich\s+meinte|meinte|lieber|stattdessen)\s+(.+)$`)
 	reInAppSearchFront = regexp.MustCompile(`(?i)^(?:(?:in|innerhalb\s+von)\s+(.+?)|(hier|im\s+chat|auf\s+dieser\s+seite|in\s+dieser\s+app))\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*such(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:nach\s+)?(.+)$`)
 	reInAppSearchMid   = regexp.MustCompile(`(?i)^such(?:e|en|t)?\s+(?:(?:bitte|mal|jetzt|kurz|schnell)\s+)*(?:(?:in|innerhalb\s+von)\s+(.+?)|(hier|im\s+chat|auf\s+dieser\s+seite|in\s+dieser\s+app))\s+nach\s+(.+)$`)
@@ -172,6 +179,12 @@ func RouteGerman(transcript string, matchKnownApp func(string) (string, bool)) D
 	// MUST NEVER trigger clicks, confirmations, or input.
 	if reNoAction.MatchString(norm) {
 		return Decision{Kind: ActionNone, Reason: "Frage oder Verneinung — keine Aktion"}
+	}
+
+	// 4b. Gedanken/Aufgaben ohne Auftrag (I-01 bis I-04) nie an den
+	// Planer geben: Lautes Denken ist kein Befehl.
+	if reMusing.MatchString(norm) && !reDirectImperative.MatchString(norm) {
+		return Decision{Kind: ActionNone, Reason: "Gedanke/Aufgabe ohne Auftrag — keine Sofortaktion"}
 	}
 
 	// 5. Pure cursor clicks ("klick hier", "doppelklick hier", "rechtsklick da")
