@@ -101,6 +101,30 @@ Aktions-Umdeutung, kein Raten. Ein `click`, der sein Label im `text`
 wiederholt (z. B. `"Chatbox"`), bleibt `bad_text`; ein fehlendes
 Klick-Ziel bleibt `bad_target`.
 
+### Messung v2 (Gemma, Dev-Split, 2026-12-19)
+
+Gleicher Ablauf wie Phase 1 (Server auf strategiert-1, Messung ab
+Denebola über Tunnel 18471), Messwerte in
+`luno-vergleich-gemma-v2.jsonl`, Rohantworten der Fehlerfälle in
+`luno-vergleich-gemma-v2-rohantworten.json` (separate Probe-Sitzung,
+daher im Wortlaut nicht identisch mit dem Lauf):
+
+| | v1 | v2 |
+|---|---|---|
+| Exakt | 2/60 (3,3 %) | **25/60 (41,7 %)** |
+| Fehler | 58 (52× `bad_target`, 6× `bad_text`) | 33 (12× `bad_target`, 21× `bad_text`) |
+| Unerwünschte Aktionen | 0 | 0 |
+| p50 / p95 gesamt | 649 / 948 ms | 651 / 947 ms |
+
+DE081 („Stopp“) ist jetzt exakt. Verbleibende Fehler sind keine
+Platzhalter mehr, sondern Modellverhalten: Text-Echos statt `""`
+(„neuer Tab“, „Excel“, Elementnamen bei `click` — DE091–DE094),
+erfundene Ziele (`browser`, `page` bei `scroll`), Rückfragen statt
+Aktion (u. a. DE013, DE023, DE044) und zwei inhaltlich falsche
+Richtungen (DE011/DE016: `back` statt `forward`). Das ist bewusst nicht
+normalisiert; der nächste Hebel wäre eine neue Prompt-/Testfall-Version,
+keine weitere stille Korrektur.
+
 ## Startbefehle
 
 ```powershell
