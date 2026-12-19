@@ -30,24 +30,67 @@ import (
 // Resuming is ONLY possible physically (hotkey/tray): with the
 // microphone off, no voice command can be heard — that is the point
 // of the pause (meetings), so there is deliberately no voice resume.
+//
+// Pause is a hard stop, not a mute (Codex P0, 2026-12-19): while
+// paused, capture and sending are both blocked, a held push-to-talk
+// key must not stream, and the mute toggle must not clear the pause.
+// The state therefore remembers the mode that was active before the
+// pause (Mode) so resume restores exactly that mode, and a
+// monotonically increasing Generation lets callers discard answers
+// that were produced before a pause/resume transition.
 type PauseState struct {
 	paused  atomic.Bool
 	since   atomic.Int64 // unix nano, 0 when not paused
 	byVoice atomic.Bool
+	mode    atomic.Value // string: mode active before the pause ("handsfree", "ptt", "wake", "stream", "muted")
+	gen     atomic.Uint64
 }
 
 // Pause switches the microphone path off. byVoice records whether the
 // pause came from the voice command (for the log line).
 func (p *PauseState) Pause(byVoice bool) {
-	p.byVoice.Store(byVoice)
-	p.since.Store(time.Now().UnixNano())
-	p.paused.Store(true)
+	p.PauseWithMode(byVoice, p.Mode())
 }
 
-// Resume reactivates the microphone path. Callers: hotkey/tray only.
-func (p *PauseState) Resume() {
-	p.paused.Store(false)
+// PauseWithMode switches the microphone path off and remembers the
+// mode to restore on resume ("handsfree", "ptt", ...). Pausing twice
+// keeps the mode captured by the first pause.
+func (p *PauseState) PauseWithMode(byVoice bool, mode string) {
+	if !p.paused.Load() && mode != "" {
+		p.mode.Store(mode)
+	}
+	p.byVoice.Store(byVoice)
+	p.since.Store(time.Now().UnixNano())
+	if p.paused.CompareAndSwap(false, true) {
+		p.gen.Add(1)
+	}
+}
+
+// Mode returns the mode that was active before the pause ("" when
+// never captured). Resume restores exactly this mode.
+func (p *PauseState) Mode() string {
+	if v := p.mode.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// Generation counts pause/resume transitions. Audio produced or
+// answers received under an older generation are stale and must be
+// discarded by callers.
+func (p *PauseState) Generation() uint64 { return p.gen.Load() }
+
+// Resume reactivates the microphone path and returns the mode that
+// was active before the pause. Callers: hotkey/tray only.
+func (p *PauseState) Resume() string {
+	prev := p.Mode()
+	if p.paused.CompareAndSwap(true, false) {
+		p.gen.Add(1)
+	}
 	p.since.Store(0)
+	return prev
 }
 
 // Paused reports whether the microphone path is off.
@@ -133,7 +176,10 @@ func (c *Chain) Process(ctx context.Context, wav []byte) (Outcome, error) {
 	if c.Gate != nil {
 		a, err := c.Gate.Assess(ctx, wav)
 		if err != nil {
-			out.Gate = speakergate.Assessment{Zone: speakergate.ZoneMark, Enrolled: true}
+			// Degraded is explicit: the decision lane must be able to
+			// tell "service said Mark" from "service failed, we
+			// assumed Mark" — both pass through, neither is a Pass.
+			out.Gate = speakergate.Assessment{Zone: speakergate.ZoneMark, Enrolled: true, Degraded: true}
 		} else {
 			out.Gate = a
 		}

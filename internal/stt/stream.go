@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/klausarent/sturzflug/internal/speakergate"
 )
 
 // StreamEvent represents a live partial (IsFinal=false), finalized segment (IsFinal=true),
@@ -20,6 +22,11 @@ type StreamEvent struct {
 	Reset       bool
 	Confidence  float64
 	ReceivedAt  time.Time
+	// Gate/GateSet: Sprecher-Gate-Bewertung genau dieser Äußerung,
+	// wenn sie lokal transkribiert wurde (Wake-Pfad). Stream-Events
+	// aus der Cloud tragen keine Bewertung.
+	Gate    speakergate.Assessment
+	GateSet bool
 }
 
 // StreamClient maintains a persistent WebSocket to Cloudflare Workers AI @cf/deepgram/nova-3

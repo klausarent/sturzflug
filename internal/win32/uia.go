@@ -15,13 +15,13 @@ import (
 )
 
 const (
-	coinitMultithreaded   = 0x0
-	clsctxInprocServer    = 0x1
-	treeScopeDescendants  = 4
-	automationModeNone    = 0
-	vtI4                  = 3
-	maxUIACandidates      = 128
-	maxUIAPasswordScan    = 512
+	coinitMultithreaded  = 0x0
+	clsctxInprocServer   = 0x1
+	treeScopeDescendants = 4
+	automationModeNone   = 0
+	vtI4                 = 3
+	maxUIACandidates     = 128
+	maxUIAPasswordScan   = 512
 
 	uiaBoundingRectPropID        = 30001
 	uiaControlTypePropID         = 30003

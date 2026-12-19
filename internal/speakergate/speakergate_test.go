@@ -79,6 +79,40 @@ func TestHTTPGate(t *testing.T) {
 	}
 }
 
+// Codex P0: Pflichtfelder strikt — fehlendes "enrolled" darf nicht
+// still zu false werden, fehlender Score bei Enrollment nicht zu 0.
+func TestHTTPGateStrictRequiredFields(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"enrolled fehlt", `{"score":0.48}`},
+		{"score fehlt trotz Enrollment", `{"enrolled":true}`},
+		{"score ausserhalb des Wertebereichs", `{"score":1.7,"enrolled":true}`},
+		{"score negativ ausserhalb", `{"score":-2,"enrolled":true}`},
+		{"leeres Objekt", `{}`},
+	}
+	for _, c := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, c.body)
+		}))
+		g := NewHTTPGate(HTTPOptions{BaseURL: srv.URL})
+		if _, err := g.Assess(context.Background(), make([]byte, 100)); err == nil {
+			t.Errorf("%s: defekte Antwort %s muss ein Fehler sein, kein stiller Default", c.name, c.body)
+		}
+		srv.Close()
+	}
+	// enrolled=false ohne score ist dagegen zulässig (kein Enrollment).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"enrolled":false}`)
+	}))
+	defer srv.Close()
+	a, err := NewHTTPGate(HTTPOptions{BaseURL: srv.URL}).Assess(context.Background(), make([]byte, 100))
+	if err != nil || a.Enrolled || a.Zone != ZonePass {
+		t.Fatalf("enrolled=false ohne Score muss wirkungslos durchlassen: %+v %v", a, err)
+	}
+}
+
 func TestHTTPGateNotEnrolled(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"score":0.0,"enrolled":false}`)

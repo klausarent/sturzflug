@@ -60,6 +60,11 @@ type Assessment struct {
 	Zone     Zone
 	Score    float64 // cosine similarity to the enrollment embedding
 	Enrolled bool    // false = no enrollment exists, gate is a no-op
+	// Degraded marks an assessment that was NOT produced by the gate
+	// service (service error, malformed answer): the voice path fell
+	// back to ZoneMark so no command is lost, but the decision lane
+	// must never treat it as evidence about the speaker.
+	Degraded bool
 }
 
 // NeedsConfirmation reports the decision-lane policy: risky actions
@@ -169,20 +174,36 @@ func (g *HTTPGate) Assess(ctx context.Context, wav []byte) (Assessment, error) {
 	if resp.StatusCode != http.StatusOK {
 		return Assessment{}, fmt.Errorf("Sprecher-Gate HTTP %d", resp.StatusCode)
 	}
+	// Pflichtfelder strikt validieren (Codex P0, 2026-12-19): ein
+	// fehlendes "enrolled" darf nicht still zu false werden (sonst
+	// liefe eine fremde Stimme ohne jede Reibung durch), und bei
+	// enrolled=true ist "score" Pflicht — ein impliziter Null-Score
+	// würde sonst als Drop fehlgedeutet. Pointer zeigen, ob das Feld
+	// in der Antwort überhaupt vorhanden war.
 	var parsed struct {
-		Score    float64 `json:"score"`
-		Enrolled bool    `json:"enrolled"`
+		Score    *float64 `json:"score"`
+		Enrolled *bool    `json:"enrolled"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return Assessment{}, fmt.Errorf("Sprecher-Gate JSON-Fehler: %w", err)
 	}
-	if !parsed.Enrolled {
+	if parsed.Enrolled == nil {
+		return Assessment{}, errors.New("Sprecher-Gate Antwort ohne Pflichtfeld \"enrolled\" — als Fehler behandelt")
+	}
+	if !*parsed.Enrolled {
 		// Service without enrollment behaves like the disabled gate.
 		return Assessment{Zone: ZonePass, Enrolled: false}, nil
 	}
+	if parsed.Score == nil {
+		return Assessment{}, errors.New("Sprecher-Gate Antwort ohne Pflichtfeld \"score\" trotz Enrollment — als Fehler behandelt")
+	}
+	score := *parsed.Score
+	if score < -1 || score > 1 {
+		return Assessment{}, fmt.Errorf("Sprecher-Gate Score %.3f außerhalb [-1, 1] — als Fehler behandelt", score)
+	}
 	return Assessment{
-		Zone:     ZoneFor(parsed.Score, g.thresholds),
-		Score:    parsed.Score,
+		Zone:     ZoneFor(score, g.thresholds),
+		Score:    score,
 		Enrolled: true,
 	}, nil
 }

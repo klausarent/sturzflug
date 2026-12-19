@@ -42,16 +42,16 @@ type Clef2Options struct {
 
 // GroundResult describes a grounded screen click point and telemetry.
 type GroundResult struct {
-	ScreenX     int
-	ScreenY     int
-	Source      string // "win32_fast", "clef2_grid", "cursor"
-	CoarseCell  string
-	FineCell    string
-	Confidence  float64
-	LatencyMs   float64
-	Stage1Ms    float64
-	Stage2Ms    float64
-	TargetHint  string
+	ScreenX    int
+	ScreenY    int
+	Source     string // "win32_fast", "clef2_grid", "cursor"
+	CoarseCell string
+	FineCell   string
+	Confidence float64
+	LatencyMs  float64
+	Stage1Ms   float64
+	Stage2Ms   float64
+	TargetHint string
 }
 
 // Clef2Grounder implements 2-stage coarse (8x5) -> zoomed fine (5x5) visual grounding
@@ -320,32 +320,32 @@ func TranslateGermanTargetHint(target string) string {
 	t := strings.TrimSpace(target)
 	low := strings.ToLower(t)
 	cues := map[string]string{
-		"chatbox":        `the text typing line ("Ask anything" / message input area, upper part of the chat box, NOT the model dropdown or toolbar below)`,
-		"chat":           `the text typing line ("Ask anything" / message input area, upper part of the chat box, NOT the model dropdown or toolbar below)`,
-		"textfeld":       `text input box / message composer field`,
-		"eingabefeld":    `text input box / message composer field`,
-		"suchfeld":       `search input box (text field, NOT camera/lens/microphone icon)`,
-		"suche":          `search input box or search button (NOT camera/lens icon)`,
-		"suchleiste":     `search input bar (NOT camera/lens icon)`,
-		"absenden":       `send message arrow button`,
-		"senden":         `send message button / arrow icon`,
-		"einstellungen":  `settings gear icon or Settings button`,
-		"schließen":      `close X button`,
-		"schliessen":     `close X button`,
-		"minimieren":     `window minimize button`,
-		"maximieren":     `window maximize button`,
-		"neuer chat":     `new chat / plus (+) button`,
-		"neue unterhaltung": `new conversation / plus (+) button`,
-		"neuer tab":      `new browser tab plus (+) button`,
-		"adressleiste":   `browser URL address bar at the top`,
-		"erstes ergebnis": `first organic blue link search result`,
+		"chatbox":             `the text typing line ("Ask anything" / message input area, upper part of the chat box, NOT the model dropdown or toolbar below)`,
+		"chat":                `the text typing line ("Ask anything" / message input area, upper part of the chat box, NOT the model dropdown or toolbar below)`,
+		"textfeld":            `text input box / message composer field`,
+		"eingabefeld":         `text input box / message composer field`,
+		"suchfeld":            `search input box (text field, NOT camera/lens/microphone icon)`,
+		"suche":               `search input box or search button (NOT camera/lens icon)`,
+		"suchleiste":          `search input bar (NOT camera/lens icon)`,
+		"absenden":            `send message arrow button`,
+		"senden":              `send message button / arrow icon`,
+		"einstellungen":       `settings gear icon or Settings button`,
+		"schließen":           `close X button`,
+		"schliessen":          `close X button`,
+		"minimieren":          `window minimize button`,
+		"maximieren":          `window maximize button`,
+		"neuer chat":          `new chat / plus (+) button`,
+		"neue unterhaltung":   `new conversation / plus (+) button`,
+		"neuer tab":           `new browser tab plus (+) button`,
+		"adressleiste":        `browser URL address bar at the top`,
+		"erstes ergebnis":     `first organic blue link search result`,
 		"erstes suchergebnis": `first organic blue link search result`,
-		"anmelden":       `Sign in / Login button`,
-		"speichern":      `Save button`,
-		"abbrechen":      `Cancel button`,
-		"weiter":         `Next / Continue button`,
-		"zurück":         `Back arrow button`,
-		"zurueck":        `Back arrow button`,
+		"anmelden":            `Sign in / Login button`,
+		"speichern":           `Save button`,
+		"abbrechen":           `Cancel button`,
+		"weiter":              `Next / Continue button`,
+		"zurück":              `Back arrow button`,
+		"zurueck":             `Back arrow button`,
 	}
 	if cue, ok := cues[low]; ok {
 		return fmt.Sprintf("%s (%q)", cue, t)

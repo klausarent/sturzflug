@@ -17,17 +17,17 @@ import (
 )
 
 const (
-	waveMapper        = ^uintptr(0) // (UINT)-1
-	waveFormatPCM     = 1
-	callbackEvent     = 0x00050000
-	whdrDone          = 0x00000001
-	whdrPrepared      = 0x00000002
-	mmSysErrNoError   = 0
-	targetSampleRate  = 16000
-	chunkMs           = 40
-	numWaveBuffers    = 8
-	preRollSamples    = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Luno"/"Öff...") is never clipped
-	maxCaptureSamples = targetSampleRate * 14
+	waveMapper         = ^uintptr(0) // (UINT)-1
+	waveFormatPCM      = 1
+	callbackEvent      = 0x00050000
+	whdrDone           = 0x00000001
+	whdrPrepared       = 0x00000002
+	mmSysErrNoError    = 0
+	targetSampleRate   = 16000
+	chunkMs            = 40
+	numWaveBuffers     = 8
+	preRollSamples     = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Luno"/"Öff...") is never clipped
+	maxCaptureSamples  = targetSampleRate * 14
 	vadSilenceChunks   = 11 // 11 * 40ms = 440 ms trailing silence ends a hands-free utterance
 	vadOnsetChunks     = 2  // 2 * 40ms = 80 ms speech onset debounce
 	vadMinSpeechChunks = 6  // >= 240 ms of active speech required (ignores brief keyboard taps / clicks)
@@ -135,13 +135,13 @@ type AudioRecorder struct {
 	stopCh  chan struct{}
 	doneCh  chan struct{}
 
-	mu         sync.Mutex
-	sessionID  uint64
-	recording  bool
-	preRoll    []int16
-	captured   []int16
-	lastRMS    float64
-	nextBuf    int
+	mu        sync.Mutex
+	sessionID uint64
+	recording bool
+	preRoll   []int16
+	captured  []int16
+	lastRMS   float64
+	nextBuf   int
 
 	// Continuous hands-free VAD + realtime PCM streaming state
 	wakeVADEnabled bool
@@ -200,6 +200,32 @@ func (a *AudioRecorder) SetWakeVAD(enabled bool) {
 // Utterances returns completed hands-free VAD WAV segments.
 func (a *AudioRecorder) Utterances() <-chan Utterance {
 	return a.utterances
+}
+
+// DiscardBuffers verwirft alle gepufferten Audiodaten (Pre-Roll,
+// laufende Aufnahme, VAD- und Stream-Akkumulator). „Luno Pause“
+// nutzt das, damit nach dem Schließen des Geräts kein Alt-Audio
+// mehr versendet oder ausgewertet werden kann.
+func (a *AudioRecorder) DiscardBuffers() {
+	a.mu.Lock()
+	a.preRoll = a.preRoll[:0]
+	a.captured = nil
+	a.recording = false
+	a.vadBuf = nil
+	a.vadActive = false
+	a.vadSpeechRun = 0
+	a.vadTotalSpeech = 0
+	a.vadSilenceRun = 0
+	a.streamAccum = a.streamAccum[:0]
+	a.mu.Unlock()
+	// Bereits übergebene Stream-Chunks aus der Warteschlange ziehen.
+	for {
+		select {
+		case <-a.streamPCM:
+		default:
+			return
+		}
+	}
 }
 
 // Start opens the microphone with format fallback (16k Mono -> 48k Stereo -> 44.1k Stereo)

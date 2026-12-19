@@ -13,11 +13,13 @@ import (
 	"github.com/klausarent/sturzflug/internal/buildinfo"
 	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/decision"
+	"github.com/klausarent/sturzflug/internal/goalcheck"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/live"
 	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/loopguard"
 	"github.com/klausarent/sturzflug/internal/privacy"
+	"github.com/klausarent/sturzflug/internal/purchasegate"
 	"github.com/klausarent/sturzflug/internal/voicepath"
 	"github.com/klausarent/sturzflug/internal/win32"
 )
@@ -49,6 +51,12 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 
 	var muted atomic.Bool
 	var pttStreaming atomic.Bool
+	// Pause-Versiegelung (Codex P0): pausedFlag sperrt Aufnahme UND
+	// Versand absolut; prevMuted stellt beim Resume den vorherigen
+	// Stumm-Zustand wieder her. Die Closures enter/exitLivePause
+	// stehen weiter unten bei cancelActiveTool.
+	var pausedFlag atomic.Bool
+	var prevMuted atomic.Bool
 	muted.Store(!e.cfg.WakeMode) // --ptt starts muted (F9-only), normal mode starts live hands-free
 
 	updateLiveHUD := func() {
@@ -97,6 +105,12 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 			case chunk, ok := <-pcmCh:
 				if !ok {
 					return
+				}
+				// Pause sperrt den Versand absolut — auch bei
+				// gehaltenem PTT (vorher: "!muted || pttStreaming"
+				// ließ Audio trotz PAUSE durch, Codex P0).
+				if pausedFlag.Load() {
+					continue
 				}
 				if !muted.Load() || pttStreaming.Load() {
 					_ = liveClient.SendAudioPCM(ctx, chunk)
@@ -154,6 +168,41 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 		ok := cancelledIDs[id]
 		toolMu.Unlock()
 		return ok
+	}
+
+	// enterLivePause/exitLivePause: die einzigen Wege in die Pause
+	// hinein und wieder heraus (Deklarationen der Flags oben bei
+	// muted/pttStreaming). Hinein geht es per Sprache oder physisch,
+	// heraus ausschließlich physisch (EventTogglePause).
+	enterLivePause := func(byVoice bool) {
+		if e.pause == nil {
+			e.pause = &voicepath.PauseState{}
+		}
+		if pausedFlag.Load() {
+			return
+		}
+		prevMuted.Store(muted.Load())
+		mode := "ptt"
+		if e.cfg.WakeMode {
+			mode = "handsfree"
+		}
+		e.pause.PauseWithMode(byVoice, mode)
+		pausedFlag.Store(true)
+		pttStreaming.Store(false)
+		muted.Store(true)
+		e.audio.DiscardBuffers()
+		e.clearPendingConfirm()
+		cancelActiveTool(nil)
+		_ = liveClient.SendAudioStreamEnd(ctx)
+		fmt.Println("[PAUSE] Mikrofonzugriff aus (Aufnahme und Versand gesperrt, Puffer verworfen). Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+	}
+	exitLivePause := func() {
+		if e.pause != nil {
+			e.pause.Resume()
+		}
+		pausedFlag.Store(false)
+		muted.Store(prevMuted.Load())
+		fmt.Printf("[PAUSE] Mikrofon wieder aktiv (Stumm-Zustand wie vor der Pause: %v).\n", prevMuted.Load())
 	}
 
 	for {
@@ -222,18 +271,26 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 				// Modell daraus eine Aktion macht. Reaktivierung
 				// nur physisch (Hotkey/Tray).
 				if inText != "" && voicepath.IsPauseCommand(inText, e.cfg.WakeWord) {
-					if e.pause == nil {
-						e.pause = &voicepath.PauseState{}
-					}
-					e.pause.Pause(true)
-					muted.Store(true)
-					cancelActiveTool(nil)
-					_ = liveClient.SendAudioStreamEnd(ctx)
-					fmt.Println("[PAUSE] Mikrofonzugriff aus. Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+					enterLivePause(true)
 				}
 				updateLiveHUD()
 
 			case live.EventToolCall:
+				if pausedFlag.Load() {
+					// Während PAUSE wird nichts ausgeführt — auch
+					// keine Tool-Calls, die das Modell noch aus der
+					// Zeit vor der Pause schickt (Codex P0).
+					fmt.Printf("[PAUSE] %d Tool-Call(s) während Pause verworfen (keine Ausführung).\n", len(ev.Calls))
+					res := make([]live.ToolResult, 0, len(ev.Calls))
+					for _, fc := range ev.Calls {
+						res = append(res, live.ToolResult{ID: fc.ID, Name: fc.Name,
+							Output: map[string]any{"ok": false, "verdict": "cancelled", "error": "Luno ist pausiert — nicht ausgeführt"}})
+					}
+					if len(res) > 0 {
+						_ = liveClient.SendToolResponses(ctx, res)
+					}
+					break
+				}
 				stateMu.Lock()
 				if curIn := strings.TrimSpace(lastInputLine.String()); curIn != "" {
 					lastUtterance = curIn
@@ -305,6 +362,12 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 		case hev := <-e.hooks.Events():
 			switch hev {
 			case win32.EventToggleMute:
+				if pausedFlag.Load() {
+					// Codex P0: Die Stummtaste darf eine aktive Pause
+					// weder verändern noch aufheben.
+					fmt.Println("[PAUSE] Stumm-Taste ignoriert — Pause bleibt aktiv, Mikrofon bleibt aus.")
+					break
+				}
 				next := !muted.Load()
 				muted.Store(next)
 				if next {
@@ -316,19 +379,10 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 				updateLiveHUD()
 
 			case win32.EventTogglePause:
-				if e.pause == nil {
-					e.pause = &voicepath.PauseState{}
-				}
-				if e.pause.Paused() {
-					e.pause.Resume()
-					muted.Store(!e.cfg.WakeMode)
-					fmt.Println("[PAUSE] Mikrofon wieder aktiv.")
+				if pausedFlag.Load() {
+					exitLivePause()
 				} else {
-					e.pause.Pause(false)
-					muted.Store(true)
-					cancelActiveTool(nil)
-					_ = liveClient.SendAudioStreamEnd(ctx)
-					fmt.Println("[PAUSE] Mikrofonzugriff aus. Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+					enterLivePause(false)
 				}
 				updateLiveHUD()
 
@@ -525,6 +579,10 @@ func (e *Engine) executeLiveToolCall(
 			return map[string]any{"ok": false, "verdict": "confirm_required", "reason": j.Reason,
 				"error": j.Message, "next": j.Message}
 		}
+		if out, blocked := e.purchaseGateResult(el.Name, screen.screenCtx); blocked {
+			fmt.Printf(" (#%d %q Kauf-Gate: %s)\n", id, el.Name, out["error"])
+			return out
+		}
 		if isUnexpectedDestructiveElement(el.Name, userUtterance) {
 			fmt.Printf(" (#%d %q blockiert — destruktiv)\n", id, el.Name)
 			return map[string]any{"ok": false, "error": fmt.Sprintf("Sicherheitsstopp: Element %q wirkt destruktiv und wurde nicht explizit verlangt", el.Name)}
@@ -615,6 +673,12 @@ func (e *Engine) executeLiveToolCall(
 			return map[string]any{"ok": false, "verdict": "confirm_required", "reason": j.Reason,
 				"error": j.Message, "next": j.Message}
 		}
+		stateMu.Lock()
+		screenForGate := lastScreen.screenCtx
+		stateMu.Unlock()
+		if out, blocked := e.purchaseGateResult(target, screenForGate); blocked {
+			return out
+		}
 		if e.liveGuard != nil {
 			if j := e.liveGuard.CheckBefore(liveguard.Action{Tool: "click_target", Target: target, TaskID: taskID}); j.Verdict == liveguard.WarnStuck {
 				return stuckToolResult(j)
@@ -700,9 +764,10 @@ func (e *Engine) executeLiveToolCall(
 		}
 		e.journal.Record(msg, false)
 		e.recordLiveAction(taskID, "open_app", app, fg.ProcessName)
-		return map[string]any{"ok": true, "result": msg, "verified": true, "renumbered": true,
+		return attachLiveGoal(map[string]any{"ok": true, "result": msg, "verified": true, "renumbered": true,
 			"foreground": fg.ProcessName + " — " + fg.Title,
-			"next":       "observe_screen aufrufen, bevor du click_id im neuen Fenster nutzt"}
+			"next":       "observe_screen aufrufen, bevor du click_id im neuen Fenster nutzt"},
+			fc, plannerScreenState{procName: fg.ProcessName, title: fg.Title})
 
 	case "open_url":
 		rawURL := argString(fc.Args, "url")
@@ -713,15 +778,25 @@ func (e *Engine) executeLiveToolCall(
 		if e.dryRun.Load() {
 			return map[string]any{"ok": true, "dry_run": true, "url": rawURL}
 		}
+		stateMu.Lock()
+		beforeURL := *lastScreen
+		stateMu.Unlock()
 		if err := win32.OpenSafeURL(rawURL); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		stateMu.Lock()
-		*lastScreen = plannerScreenState{}
-		stateMu.Unlock()
+		// Kein ungeprüftes ok mehr: Kontroll-Snapshot aufnehmen und
+		// das weiche goalcheck-Ziel (Host sichtbar) auswerten. Der
+		// frische Snapshot geht mit ans Modell, damit es die Seite
+		// wirklich sieht statt Erfolg zu raten.
+		afterURL, changedURL, _ := e.postActionObserveSettle(ctx, stateMu, lastScreen, beforeURL, 600*time.Millisecond)
 		e.journal.Record("URL: "+rawURL, false)
-		e.recordLiveAction(taskID, "open_url", rawURL, "")
-		return map[string]any{"ok": true, "url": rawURL, "renumbered": true}
+		e.recordLiveAction(taskID, "open_url", rawURL, afterURL.procName)
+		out := map[string]any{"ok": true, "url": rawURL, "renumbered": true,
+			"foreground":     afterURL.procName + " — " + afterURL.title,
+			"screen_changed": changedURL, "element_count": len(afterURL.idMap),
+			"screen": afterURL.screenCtx,
+			"next":   "Im frischen Snapshot prüfen, ob die Seite geladen ist; erst dann Ziel als erreicht melden"}
+		return attachLiveGoal(out, fc, afterURL)
 
 	case "type_text":
 		text := argString(fc.Args, "text")
@@ -887,7 +962,7 @@ func (e *Engine) executeLiveToolCall(
 		if known && !changed && !arrived {
 			out["warning"] = outcome
 		}
-		return out
+		return attachLiveGoal(out, fc, after)
 
 	case "hotkey":
 		keys := argStringSlice(fc.Args, "keys")
@@ -938,6 +1013,42 @@ func (e *Engine) executeLiveToolCall(
 		fmt.Println(" (unbekanntes Tool)")
 		return map[string]any{"ok": false, "error": "unbekanntes Tool: " + fc.Name}
 	}
+}
+
+// attachLiveGoal hängt das deterministische goalcheck-Verdikt an ein
+// Tool-Ergebnis (goalcheck.LiveGoal). Hart + nachweislich nicht
+// erreicht kippt ok auf false — das Modell darf dann keinen Erfolg
+// melden. Weiche Ziele und Unknown bleiben Warnung/Notiz.
+// purchaseGateResult prüft einen Klick gegen das Kauf-Gate (N-12):
+// Warenkorb ok, Kaufabschluss immer Bestätigung, über der
+// eingestellten Schwelle nur mit App-Bestätigung.
+func (e *Engine) purchaseGateResult(label, screenCtx string) (map[string]any, bool) {
+	v := purchasegate.Judge(label, screenCtx, e.cfg.PurchaseThresholdEUR)
+	if v.Allowed {
+		return nil, false
+	}
+	return map[string]any{"ok": false, "verdict": "confirm_required",
+		"reason": "purchase_gate", "needs_app_confirmation": v.NeedsAppOK,
+		"amount_eur": v.AmountEUR, "amount_known": v.AmountKnown,
+		"error": v.Reason, "next": "Klaus um Bestätigung bitten; ohne sein Ja nicht klicken"}, true
+}
+
+func attachLiveGoal(out map[string]any, fc live.ToolCall, screen plannerScreenState) map[string]any {
+	goal, hard, ok := goalcheck.LiveGoal(fc.Name, fc.Args, win32.AppProcesses)
+	if !ok {
+		return out
+	}
+	res := goalcheck.Evaluate(goal, goalView(screen))
+	for k, v := range goalcheck.VerdictFields(goal, res, hard) {
+		out[k] = v
+	}
+	if goalcheck.BlocksSuccess(res, hard) {
+		out["ok"] = false
+		out["verified"] = false
+		out["error"] = "Zielprüfung: " + res.Reason + ". Nicht als erledigt melden."
+		out["next"] = "observe_screen aufrufen und prüfen, welches Fenster aktiv ist; Ursache ehrlich melden statt Erfolg zu behaupten"
+	}
+	return out
 }
 
 func argString(args map[string]any, key string) string {

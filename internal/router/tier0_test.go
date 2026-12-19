@@ -143,3 +143,12 @@ func TestDestructiveFlag(t *testing.T) {
 		t.Errorf("expected klick auf Löschen to be flagged destructive")
 	}
 }
+
+// T-04 regression: "schreib: <Text>" with colon is dictation,
+// not a planner task.
+func TestDictateWithColon(t *testing.T) {
+	d := RouteGerman("schreib: Prüfe den Build und sag mir, was fehlschlägt", nil)
+	if d.Kind != ActionTypeText || d.Text != "Prüfe den Build und sag mir, was fehlschlägt" {
+		t.Fatalf("schreib: muss tippen, got %+v", d)
+	}
+}

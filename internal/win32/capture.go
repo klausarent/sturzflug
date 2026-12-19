@@ -18,24 +18,24 @@ import (
 )
 
 const (
-	biRGB         = 0
-	dibRGBColors  = 0
-	srccopy       = 0x00CC0020
-	captureBlt    = 0x40000000
+	biRGB        = 0
+	dibRGBColors = 0
+	srccopy      = 0x00CC0020
+	captureBlt   = 0x40000000
 )
 
 var (
 	modGdi32 = windows.NewLazySystemDLL("gdi32.dll")
 
-	procGetDC                  = modUser32.NewProc("GetDC")
-	procReleaseDC              = modUser32.NewProc("ReleaseDC")
-	procCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC               = modGdi32.NewProc("DeleteDC")
-	procCreateDIBSection       = modGdi32.NewProc("CreateDIBSection")
-	procSelectObject           = modGdi32.NewProc("SelectObject")
-	procDeleteObject           = modGdi32.NewProc("DeleteObject")
-	procBitBlt                 = modGdi32.NewProc("BitBlt")
-	procGdiFlush               = modGdi32.NewProc("GdiFlush")
+	procGetDC              = modUser32.NewProc("GetDC")
+	procReleaseDC          = modUser32.NewProc("ReleaseDC")
+	procCreateCompatibleDC = modGdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC           = modGdi32.NewProc("DeleteDC")
+	procCreateDIBSection   = modGdi32.NewProc("CreateDIBSection")
+	procSelectObject       = modGdi32.NewProc("SelectObject")
+	procDeleteObject       = modGdi32.NewProc("DeleteObject")
+	procBitBlt             = modGdi32.NewProc("BitBlt")
+	procGdiFlush           = modGdi32.NewProc("GdiFlush")
 )
 
 type bitmapInfoHeader struct {

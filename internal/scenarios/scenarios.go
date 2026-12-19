@@ -176,7 +176,7 @@ func knownApps(q string) (string, bool) {
 	apps := map[string]string{
 		"excel": "excel", "outlook": "outlook", "chrome": "chrome",
 		"edge": "edge", "notepad": "notepad", "editor": "notepad",
-		"explorer": "explorer",
+		"explorer": "explorer", "terminal": "terminal",
 		// Deliberately no web apps here: the router itself must
 		// keep WhatsApp/Notion/Shopify/HubSpot/Google Ads in-app.
 	}
@@ -218,6 +218,9 @@ func RunSimulated() []Result {
 	out = append(out, scenarioPropertySearchContainerFocus()...)
 	out = append(out, scenarioCodexPR6()...)
 	out = append(out, scenarioVoicePathM1()...)
+	out = append(out, scenarioCatalogNight()...)
+	out = append(out, scenarioCatalogNight2()...)
+	out = append(out, scenarioCatalogNight3()...)
 	return out
 }
 

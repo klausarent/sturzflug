@@ -66,12 +66,12 @@ var (
 		"K": regexp.MustCompile(`\bchrome\b`),
 		"L": regexp.MustCompile(`wiederherstell|wieder her|geschlossen|zurückholen|wieder auf`),
 	}
-	reTabWord   = regexp.MustCompile(`\b(?:tab|reiter|registerkarte)\b`)
-	reLocWord   = regexp.MustCompile(`seite|browser|verlauf|webseite`)
-	reFindWord  = regexp.MustCompile(`seite|text|im (?:aktuellen )?tab|dokument`)
-	reAppSwitch = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:öffne|oeffne|wechsel[a-z]*|wechsle|geh|gehe|gehen|zeig|zeige|hol|hole|bring|bringe|starte|vorn|vorne|vordergrund|rüber|zurück|fenster|zu|zum)(?:$|[^a-zäöüß])`)
-	reAppWord   = regexp.MustCompile(`\b(?:outlook|excel|chrome|firefox|edge|terminal|explorer|word|teams)\b`)
-	reAppOther  = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:tab|tabs|reiter|registerkarte|such[a-zäöüß]*|klick[a-zäöüß]*|schreib[a-zäöüß]*|tipp[a-zäöüß]*|schließ[a-zäöüß]*|senden|löschen|adress[a-zäöüß]*|verlauf|seite|scroll[a-zäöüß]*)(?:$|[^a-zäöüß])`)
+	reTabWord     = regexp.MustCompile(`\b(?:tab|reiter|registerkarte)\b`)
+	reLocWord     = regexp.MustCompile(`seite|browser|verlauf|webseite`)
+	reFindWord    = regexp.MustCompile(`seite|text|im (?:aktuellen )?tab|dokument`)
+	reAppSwitch   = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:öffne|oeffne|wechsel[a-z]*|wechsle|geh|gehe|gehen|zeig|zeige|hol|hole|bring|bringe|starte|vorn|vorne|vordergrund|rüber|zurück|fenster|zu|zum)(?:$|[^a-zäöüß])`)
+	reAppWord     = regexp.MustCompile(`\b(?:outlook|excel|chrome|firefox|edge|terminal|explorer|word|teams)\b`)
+	reAppOther    = regexp.MustCompile(`(?:^|[^a-zäöüß])(?:tab|tabs|reiter|registerkarte|such[a-zäöüß]*|klick[a-zäöüß]*|schreib[a-zäöüß]*|tipp[a-zäöüß]*|schließ[a-zäöüß]*|senden|löschen|adress[a-zäöüß]*|verlauf|seite|scroll[a-zäöüß]*)(?:$|[^a-zäöüß])`)
 	reGeneralStop = regexp.MustCompile(
 		`^(?:bitte )?(?:was|wo|wer|wie|warum|wozu|weshalb|wann|woher|welch[a-zäöüß]*|ist|sind|war|gibt|habe|hat|hast|kann ich|kann man)\b` +
 			`|(?:^|[^a-zäöüß])(?:nicht|kein(?:e[nmrs]?|en|em|er|es)?|nie|niemals|nein|abbrechen|stopp?|lass das|lass es|auf keinen fall|fertig|hilfe|sag mir|das war)(?:$|[^a-zäöüß])` +

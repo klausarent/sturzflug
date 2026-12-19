@@ -68,15 +68,15 @@ type Config struct {
 	// ("gemini", default) and the local chain ("local": speaker gate →
 	// Transcribe 2 Nano → name correction). Gemini Live is unaffected
 	// and stays the comparison baseline.
-	VoiceSTTProvider string `json:"voice_stt_provider"` // "gemini" (default) or "local"
-	LocalSTTBaseURL  string `json:"local_stt_base_url"` // default http://127.0.0.1:18490
-	LocalSTTModel    string `json:"local_stt_model"`    // default cohere-transcribe-2-nano
+	VoiceSTTProvider string `json:"voice_stt_provider"`          // "gemini" (default) or "local"
+	LocalSTTBaseURL  string `json:"local_stt_base_url"`          // default http://127.0.0.1:18490
+	LocalSTTModel    string `json:"local_stt_model"`             // default cohere-transcribe-2-nano
 	LocalSTTCommand  string `json:"local_stt_command,omitempty"` // process adapter instead of HTTP when set
 	LocalSTTArgs     string `json:"local_stt_args,omitempty"`    // space-separated args for the command
 
 	// Speaker gate (ECAPA service, optional, only with enrollment).
-	SpeakerGateEnabled       bool    `json:"speaker_gate_enabled"` // default false
-	SpeakerGateURL           string  `json:"speaker_gate_url"`     // default http://127.0.0.1:18491
+	SpeakerGateEnabled       bool    `json:"speaker_gate_enabled"`        // default false
+	SpeakerGateURL           string  `json:"speaker_gate_url"`            // default http://127.0.0.1:18491
 	SpeakerGatePassThreshold float64 `json:"speaker_gate_pass_threshold"` // default 0.35
 	SpeakerGateDropThreshold float64 `json:"speaker_gate_drop_threshold"` // default 0.15
 
@@ -88,6 +88,21 @@ type Config struct {
 	// eine ausdrückliche Bestätigung (einstellbar, Onboarding-
 	// Entscheidung; das Gate-Verhalten folgt in M3).
 	PurchaseThresholdEUR float64 `json:"purchase_threshold_eur"` // default 50
+
+	// NightFlowsEnabled schaltet die Engine-Anbindung von
+	// Chrome-Profil-Wechsel (chromeprofile) und Screenshot-Einfügen
+	// (clipshot) frei. Standard AUS (Codex P0, 2026-12-19): beide
+	// Integrationen sind noch nicht auf echter Windows-Hardware
+	// verifiziert (Clipboard CF_DIB, Profilstart); erst nach dem
+	// Runtime-Nachweis mit Klaus (3×-Regel) ausdrücklich aktivieren.
+	NightFlowsEnabled bool `json:"night_flows_enabled"`
+
+	// FeedbackMode: "overlay", "tts" or "both" (default: overlay
+	// always, tone for questions/confirmations/errors).
+	FeedbackMode string `json:"feedback_mode,omitempty"`
+	// EnrollmentKeepAudio: keep enrollment reference audio locally
+	// (default true, deletable any time; Klaus: egal, Standard an).
+	EnrollmentKeepAudio bool `json:"enrollment_keep_audio"`
 
 	// Execution & UX
 	WakeMode        bool   `json:"wake_mode"` // true = hands-free wake word ("Luno"), false = F9 PTT only
@@ -113,41 +128,43 @@ type Config struct {
 // Default returns sensible German-first defaults for Windows 11.
 func Default() Config {
 	return Config{
-		LiveMode:              "auto",
-		GeminiLiveModel:       "models/gemini-4-live",
-		STTProvider:           "cf-whisper",
-		STTModel:              "@cf/openai/whisper-large-v3-turbo",
-		Language:              "de",
-		ClefModel:             "@cf/cloudflare/clef-2",
-		GrounderMaxW:          960,
-		GrounderMaxH:          600,
-		GrounderQuality:       75,
-		PlannerMode:           "auto",
-		LocalSelectorMode:     "active",
-		OllamaURL:             "http://127.0.0.1:11434",
-		OllamaModel:           "qwen2.5:3b",
-		CFPlannerModel:        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-		CompareMode:           false,
-		CompareBaseURL:        "http://127.0.0.1:18470/v1",
-		CompareModel:          "luno-test",
-		CompareTimeoutSeconds: 5,
-		VoiceSTTProvider:      "gemini",
-		LocalSTTBaseURL:       "http://127.0.0.1:18490",
-		LocalSTTModel:         "cohere-transcribe-2-nano",
-		SpeakerGateEnabled:    false,
-		SpeakerGateURL:        "http://127.0.0.1:18491",
+		LiveMode:                 "auto",
+		GeminiLiveModel:          "models/gemini-4-live",
+		STTProvider:              "cf-whisper",
+		STTModel:                 "@cf/openai/whisper-large-v3-turbo",
+		Language:                 "de",
+		ClefModel:                "@cf/cloudflare/clef-2",
+		GrounderMaxW:             960,
+		GrounderMaxH:             600,
+		GrounderQuality:          75,
+		PlannerMode:              "auto",
+		LocalSelectorMode:        "active",
+		OllamaURL:                "http://127.0.0.1:11434",
+		OllamaModel:              "qwen2.5:3b",
+		CFPlannerModel:           "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		CompareMode:              false,
+		CompareBaseURL:           "http://127.0.0.1:18470/v1",
+		CompareModel:             "luno-test",
+		CompareTimeoutSeconds:    5,
+		VoiceSTTProvider:         "gemini",
+		LocalSTTBaseURL:          "http://127.0.0.1:18490",
+		LocalSTTModel:            "cohere-transcribe-2-nano",
+		SpeakerGateEnabled:       false,
+		SpeakerGateURL:           "http://127.0.0.1:18491",
 		SpeakerGatePassThreshold: 0.35,
 		SpeakerGateDropThreshold: 0.15,
-		PurchaseThresholdEUR:  50,
-		WakeMode:              true,
-		WakeWord:              "luno",
-		DryRun:                false,
-		ShowOverlay:           true,
-		PrivacyGuard:          true,
-		SaveLastClick:         true,
-		AudioDeviceID:         -1,
-		PTTPostRollMs:         250,
-		TakeoverPxDelta:       22,
+		PurchaseThresholdEUR:     50,
+		FeedbackMode:             "both",
+		EnrollmentKeepAudio:      true,
+		WakeMode:                 true,
+		WakeWord:                 "luno",
+		DryRun:                   false,
+		ShowOverlay:              true,
+		PrivacyGuard:             true,
+		SaveLastClick:            true,
+		AudioDeviceID:            -1,
+		PTTPostRollMs:            250,
+		TakeoverPxDelta:          22,
 
 		ConversationMemory:            true,
 		ConversationBudgetChars:       1200,
@@ -403,8 +420,14 @@ func Load(customPath string) (Config, error) {
 	if cfg.SpeakerGateDropThreshold <= 0 || cfg.SpeakerGateDropThreshold >= cfg.SpeakerGatePassThreshold {
 		cfg.SpeakerGateDropThreshold = def.SpeakerGateDropThreshold
 	}
-	if cfg.PurchaseThresholdEUR < 0 {
+	if cfg.PurchaseThresholdEUR <= 0 {
 		cfg.PurchaseThresholdEUR = def.PurchaseThresholdEUR
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.FeedbackMode)) {
+	case "overlay", "tts", "both":
+		cfg.FeedbackMode = strings.ToLower(strings.TrimSpace(cfg.FeedbackMode))
+	default:
+		cfg.FeedbackMode = def.FeedbackMode
 	}
 
 	return cfg, nil
@@ -414,6 +437,62 @@ func Load(customPath string) (Config, error) {
 // the local chain (gate → Transcribe 2 → name correction).
 func (c Config) UseLocalVoicePath() bool {
 	return strings.EqualFold(strings.TrimSpace(c.VoiceSTTProvider), "local")
+}
+
+// AudioRoute ist der EINE wirksame Eingabepfad einer Sitzung. Er wird
+// vor jeder Aufnahme bestimmt und für Startprüfung, Anzeige, PTT und
+// Freihand gleichermaßen verwendet (Codex P0, 2026-12-19: die lokale
+// Auswahl konnte übergangen werden — auto + Gemini-Key landete trotz
+// voice_stt_provider=local bei Gemini Live, cf-nova3 konnte die
+// lokale Auswahl im Freihandmodus ersetzen).
+type AudioRoute int
+
+const (
+	// RouteClassic: klassische Pipeline mit cfg.STTProvider.
+	RouteClassic AudioRoute = iota
+	// RouteGeminiLive: natives Gemini Live (Audio geht an Google).
+	RouteGeminiLive
+	// RouteLocal: lokale Kette (Gate → Transcribe 2 → Namenskorrektur).
+	// Kein Audio verlässt den Rechner; ein Cloud-Fallback existiert
+	// auf dieser Route nicht — bei STT-Ausfall bricht die Erkennung
+	// ab statt auszuweichen.
+	RouteLocal
+)
+
+func (r AudioRoute) String() string {
+	switch r {
+	case RouteGeminiLive:
+		return "gemini-live"
+	case RouteLocal:
+		return "lokal"
+	default:
+		return "klassisch"
+	}
+}
+
+// AudioRoute bestimmt den wirksamen Eingabepfad und meldet
+// widersprüchliche Auswahl als Fehler, statt still einen anderen
+// Pfad zu nehmen: Lokale Auswahl + Gemini Live ist ein Konflikt
+// (Live-Modus auf "off"/"classic" setzen), kein Fallback.
+func (c Config) AudioRoute() (AudioRoute, error) {
+	if c.UseLocalVoicePath() {
+		if c.UseGeminiLive() {
+			return RouteClassic, errors.New("widersprüchliche Audio-Auswahl: voice_stt_provider=local, aber Gemini Live ist aktiv (live_mode/GEMINI_API_KEY) — live_mode auf \"off\" oder \"classic\" setzen, damit kein Audio in die Cloud geht")
+		}
+		return RouteLocal, nil
+	}
+	if c.UseGeminiLive() {
+		return RouteGeminiLive, nil
+	}
+	return RouteClassic, nil
+}
+
+// ClassicRealtimeStream meldet, ob der klassische Freihandmodus den
+// Cloudflare-Echtzeit-Stream (cf-nova3) nutzen darf. Bei lokaler
+// Auswahl ist der Stream IMMER aus: Transkripte kämen sonst direkt
+// aus der Cloud und würden die lokale Kette umgehen.
+func (c Config) ClassicRealtimeStream() bool {
+	return c.WakeMode && c.STTProvider == "cf-nova3" && c.HasCloudflare() && !c.UseLocalVoicePath()
 }
 
 // LocalSTTCommandArgs splits the configured process-adapter args.

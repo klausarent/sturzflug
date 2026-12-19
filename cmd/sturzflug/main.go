@@ -90,6 +90,9 @@ Optionen für run:
   --wake-word <wort>      Startwort (Standard: luno)
   --ptt                   Nur Push-to-Talk (F9) statt dauerhaftem Startwort (0 Hintergrund-Audio)
   --say "<text>"          Reproduzierbarer Streaming-Test (Wort für Wort, "..." = Pause)
+  --wav-test <ordner>     WAV-Testmodus: Szenario-WAVs statt Mikrofon einspeisen (3x-Regel, Dry-Run)
+  --wav-repeat <n>        Wiederholungen je WAV-Fall (Standard: 3)
+  --wav-live              WAV-Test wirklich ausführen statt Dry-Run (ausdrückliche Entscheidung)
   --stt <provider>        Classic-STT-Provider (cf-whisper, cf-nova3, openai-compat)
   --local-selector <mod>  Lokaler Qwen-Entscheider im Classic-Modus: active, shadow, off
   --dry-run               Simulationsmodus (zeigt Ziele & Klicks, klickt aber nicht)
@@ -110,6 +113,9 @@ func runAssistant(args []string) error {
 	pttOnly := fs.Bool("ptt", false, "Nur F9 Push-to-Talk statt Startwort Luno")
 	wakeWord := fs.String("wake-word", "", "Eigenes Startwort (Standard: luno)")
 	sayScript := fs.String("say", "", "Simuliert Live-Sprache Wort für Wort (\"...\" = Satzpause)")
+	wavTestDir := fs.String("wav-test", "", "WAV-Testmodus: Ordner mit Szenario-WAVs statt Mikrofon (Dry-Run)")
+	wavRepeat := fs.Int("wav-repeat", 3, "Wiederholungen je WAV-Fall (3x-Regel)")
+	wavLive := fs.Bool("wav-live", false, "WAV-Test wirklich ausführen statt Dry-Run")
 	sttFlag := fs.String("stt", "", "STT-Provider überschreiben (cf-whisper, cf-nova3, openai-compat)")
 	selFlag := fs.String("local-selector", "", "Lokaler Qwen-Entscheider (active, shadow, off)")
 	liveFlag := fs.String("live", "", "Multimodaler Live-Modus (auto, gemini, off)")
@@ -168,15 +174,27 @@ func runAssistant(args []string) error {
 	if strings.TrimSpace(*sayScript) != "" {
 		return eng.SimulateSay(ctx, strings.TrimSpace(*sayScript))
 	}
+	if strings.TrimSpace(*wavTestDir) != "" {
+		return eng.RunWAVTest(ctx, strings.TrimSpace(*wavTestDir), *wavRepeat, *wavLive)
+	}
 
 	if strings.EqualFold(cfg.LiveMode, "gemini") && !cfg.HasGemini() {
 		fmt.Println("Hinweis: --live gemini gewählt, aber GEMINI_API_KEY fehlt.")
 		return fmt.Errorf("GEMINI_API_KEY fehlt")
 	}
-	if !cfg.UseGeminiLive() && !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {
+	// Bei lokaler STT-Auswahl darf die Startprüfung nicht an
+	// Cloud-Zugangsdaten scheitern — der lokale Pfad braucht keine
+	// (Codex P0: die CLI konnte trotz voice_stt_provider=local an
+	// einem cf-Provider ohne Cloudflare-Zugang sterben).
+	if !cfg.UseLocalVoicePath() && !cfg.UseGeminiLive() && !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {
 		fmt.Println("Hinweis: Noch kein Cloudflare Workers AI Token konfiguriert.")
 		fmt.Println("Führe einmal 'sturzflug setup' aus oder setze STURZFLUG_CF_ACCOUNT_ID + STURZFLUG_CF_TOKEN (oder GEMINI_API_KEY).")
 		return fmt.Errorf("Cloudflare-Zugangsdaten fehlen")
+	}
+	// Widersprüchliche Audio-Auswahl (lokal + Gemini Live) früh und
+	// klar ablehnen statt still einen anderen Pfad zu nehmen.
+	if _, err := cfg.AudioRoute(); err != nil {
+		return err
 	}
 
 	return eng.Run(ctx)

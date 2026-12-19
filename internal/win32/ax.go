@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	gwlStyle        = ^uintptr(15) // -16
-	esPasswordStyle = 0x0020
+	gwlStyle         = ^uintptr(15) // -16
+	esPasswordStyle  = 0x0020
 	maxChildControls = 128
 )
 
