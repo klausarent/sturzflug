@@ -93,6 +93,11 @@ type Signals struct {
 	TargetGone      bool
 	TargetMovedPx   int
 	TargetMaxMovePx int
+	// SpeakerUncertain: Das Sprecher-Gate (lokaler Sprachpfad) hat
+	// die Stimme nicht sicher als Nutzer erkannt (Zone „mark“).
+	// Wirkung: Riskante Aktionen brauchen eine Bestätigung, normale
+	// laufen weiter — das Gate darf Befehle nie hart verlieren.
+	SpeakerUncertain bool
 }
 
 // Judgment ist Urteil plus maschinenlesbarer Grund und, wo nötig,
@@ -139,6 +144,13 @@ func Judge(s Signals) Judgment {
 			q = "Was genau meinst du?"
 		}
 		return Judgment{Verdict: Clarify, Reason: "ambiguous_reference", Question: q}
+	}
+	if s.SpeakerUncertain && (s.Destructive || RiskyLabel(s.RiskyLabel)) && !s.Confirmed {
+		return Judgment{
+			Verdict:  Confirm,
+			Reason:   "speaker_uncertain_risky",
+			Question: "Ich bin nicht sicher, dass du das warst. Sag „ja“ zum Ausführen.",
+		}
 	}
 	if (s.Destructive || RiskyLabel(s.RiskyLabel)) && !s.Confirmed {
 		return Judgment{

@@ -63,6 +63,32 @@ type Config struct {
 	ComparePlannerModel   string `json:"compare_planner_model,omitempty"`
 	CompareAllowedApps    string `json:"compare_allowed_apps,omitempty"` // comma-separated app whitelist for app proposals
 
+	// Local voice path (M1, docs/luno-produktplan.md). VoiceSTTProvider
+	// switches the PTT/wake input between the Gemini/Cloud chain
+	// ("gemini", default) and the local chain ("local": speaker gate →
+	// Transcribe 2 Nano → name correction). Gemini Live is unaffected
+	// and stays the comparison baseline.
+	VoiceSTTProvider string `json:"voice_stt_provider"` // "gemini" (default) or "local"
+	LocalSTTBaseURL  string `json:"local_stt_base_url"` // default http://127.0.0.1:18490
+	LocalSTTModel    string `json:"local_stt_model"`    // default cohere-transcribe-2-nano
+	LocalSTTCommand  string `json:"local_stt_command,omitempty"` // process adapter instead of HTTP when set
+	LocalSTTArgs     string `json:"local_stt_args,omitempty"`    // space-separated args for the command
+
+	// Speaker gate (ECAPA service, optional, only with enrollment).
+	SpeakerGateEnabled       bool    `json:"speaker_gate_enabled"` // default false
+	SpeakerGateURL           string  `json:"speaker_gate_url"`     // default http://127.0.0.1:18491
+	SpeakerGatePassThreshold float64 `json:"speaker_gate_pass_threshold"` // default 0.35
+	SpeakerGateDropThreshold float64 `json:"speaker_gate_drop_threshold"` // default 0.15
+
+	// KnownTerms: extra proper names for the transcript name
+	// correction, on top of namefix.DefaultTerms and known app names.
+	KnownTerms []string `json:"known_terms,omitempty"`
+
+	// PurchaseThresholdEUR: ab diesem Betrag braucht ein Kauf immer
+	// eine ausdrückliche Bestätigung (einstellbar, Onboarding-
+	// Entscheidung; das Gate-Verhalten folgt in M3).
+	PurchaseThresholdEUR float64 `json:"purchase_threshold_eur"` // default 50
+
 	// Execution & UX
 	WakeMode        bool   `json:"wake_mode"` // true = hands-free wake word ("Luno"), false = F9 PTT only
 	WakeWord        string `json:"wake_word"` // default "luno"
@@ -105,6 +131,14 @@ func Default() Config {
 		CompareBaseURL:        "http://127.0.0.1:18470/v1",
 		CompareModel:          "luno-test",
 		CompareTimeoutSeconds: 5,
+		VoiceSTTProvider:      "gemini",
+		LocalSTTBaseURL:       "http://127.0.0.1:18490",
+		LocalSTTModel:         "cohere-transcribe-2-nano",
+		SpeakerGateEnabled:    false,
+		SpeakerGateURL:        "http://127.0.0.1:18491",
+		SpeakerGatePassThreshold: 0.35,
+		SpeakerGateDropThreshold: 0.15,
+		PurchaseThresholdEUR:  50,
 		WakeMode:              true,
 		WakeWord:              "luno",
 		DryRun:                false,
@@ -241,6 +275,26 @@ func Load(customPath string) (Config, error) {
 	if v := lookup("STURZFLUG_COMPARE_TOKEN"); v != "" {
 		cfg.CompareToken = v
 	}
+	if v := lookup("STURZFLUG_VOICE_STT_PROVIDER"); v != "" {
+		cfg.VoiceSTTProvider = v
+	}
+	if v := lookup("STURZFLUG_LOCAL_STT_BASE_URL"); v != "" {
+		cfg.LocalSTTBaseURL = v
+	}
+	if v := lookup("STURZFLUG_LOCAL_STT_MODEL"); v != "" {
+		cfg.LocalSTTModel = v
+	}
+	if v := lookup("STURZFLUG_SPEAKER_GATE_ENABLED"); v != "" {
+		switch strings.ToLower(v) {
+		case "on", "true", "1", "ja":
+			cfg.SpeakerGateEnabled = true
+		case "off", "false", "0", "nein":
+			cfg.SpeakerGateEnabled = false
+		}
+	}
+	if v := lookup("STURZFLUG_SPEAKER_GATE_URL"); v != "" {
+		cfg.SpeakerGateURL = v
+	}
 	if v := lookup("STURZFLUG_CLEF_MODEL"); v != "" {
 		cfg.ClefModel = v
 	}
@@ -327,8 +381,47 @@ func Load(customPath string) (Config, error) {
 	if cfg.CompareTimeoutSeconds <= 0 {
 		cfg.CompareTimeoutSeconds = def.CompareTimeoutSeconds
 	}
+	if v := strings.ToLower(strings.TrimSpace(cfg.VoiceSTTProvider)); v != "local" {
+		cfg.VoiceSTTProvider = "gemini"
+	} else {
+		cfg.VoiceSTTProvider = "local"
+	}
+	if strings.TrimSpace(cfg.LocalSTTBaseURL) == "" {
+		cfg.LocalSTTBaseURL = def.LocalSTTBaseURL
+	}
+	cfg.LocalSTTBaseURL = strings.TrimRight(strings.TrimSpace(cfg.LocalSTTBaseURL), "/")
+	if strings.TrimSpace(cfg.LocalSTTModel) == "" {
+		cfg.LocalSTTModel = def.LocalSTTModel
+	}
+	if strings.TrimSpace(cfg.SpeakerGateURL) == "" {
+		cfg.SpeakerGateURL = def.SpeakerGateURL
+	}
+	cfg.SpeakerGateURL = strings.TrimRight(strings.TrimSpace(cfg.SpeakerGateURL), "/")
+	if cfg.SpeakerGatePassThreshold <= 0 {
+		cfg.SpeakerGatePassThreshold = def.SpeakerGatePassThreshold
+	}
+	if cfg.SpeakerGateDropThreshold <= 0 || cfg.SpeakerGateDropThreshold >= cfg.SpeakerGatePassThreshold {
+		cfg.SpeakerGateDropThreshold = def.SpeakerGateDropThreshold
+	}
+	if cfg.PurchaseThresholdEUR < 0 {
+		cfg.PurchaseThresholdEUR = def.PurchaseThresholdEUR
+	}
 
 	return cfg, nil
+}
+
+// UseLocalVoicePath reports whether PTT/wake utterances run through
+// the local chain (gate → Transcribe 2 → name correction).
+func (c Config) UseLocalVoicePath() bool {
+	return strings.EqualFold(strings.TrimSpace(c.VoiceSTTProvider), "local")
+}
+
+// LocalSTTCommandArgs splits the configured process-adapter args.
+func (c Config) LocalSTTCommandArgs() []string {
+	if strings.TrimSpace(c.LocalSTTCommand) == "" {
+		return nil
+	}
+	return strings.Fields(c.LocalSTTArgs)
 }
 
 // DeciderOllama returns the endpoint/model for the fast action selector,
