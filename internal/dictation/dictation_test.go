@@ -175,6 +175,52 @@ func TestRemoveLastSentenceOnly(t *testing.T) {
 	}
 }
 
+func TestParseStart(t *testing.T) {
+	cases := []struct {
+		in, target, rest string
+		ok               bool
+	}{
+		{"Diktat an Claude: Prüfe den Build", "Claude", "Prüfe den Build", true},
+		{"Diktat an Codex", "Codex", "", true},
+		{"Diktat: Hallo Welt", "aktuelles Feld", "Hallo Welt", true},
+		{"Das Diktat ist fertig", "", "", false},
+		{"Diktiere einen Brief", "", "", false},
+		{"Öffne das Terminal", "", "", false},
+	}
+	for _, c := range cases {
+		target, rest, ok := ParseStart(c.in)
+		if target != c.target || rest != c.rest || ok != c.ok {
+			t.Errorf("ParseStart(%q) = (%q,%q,%v), want (%q,%q,%v)", c.in, target, rest, ok, c.target, c.rest, c.ok)
+		}
+	}
+}
+
+// Sync liefert Anhänge- und Lösch-Differenzen in Runen.
+func TestSyncDeltas(t *testing.T) {
+	var s Session
+	s.Start("Claude")
+	s.Feed("Erster Satz.")
+	app, del := s.Sync()
+	if app != "Erster Satz." || del != 0 {
+		t.Fatalf("Sync1 = (%q,%d)", app, del)
+	}
+	s.Feed("Zweiter Satz.")
+	app, del = s.Sync()
+	if app != " Zweiter Satz." || del != 0 {
+		t.Fatalf("Sync2 = (%q,%d)", app, del)
+	}
+	s.Feed("Letzten Satz streichen.")
+	app, del = s.Sync()
+	if app != "" || del != len([]rune(" Zweiter Satz.")) {
+		t.Fatalf("Sync3 = (%q,%d), want Löschung des zweiten Satzes", app, del)
+	}
+	s.Feed("Abbruch, alles verwerfen.")
+	app, del = s.Sync()
+	if app != "" || del != len([]rune("Erster Satz.")) {
+		t.Fatalf("Sync4 = (%q,%d), want Löschung des Rests", app, del)
+	}
+}
+
 // „Neue Zeile“ als eigenes Segment ist Formatierung im Entwurf.
 func TestStandaloneNewLine(t *testing.T) {
 	var s Session

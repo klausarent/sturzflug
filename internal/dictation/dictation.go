@@ -25,6 +25,7 @@
 package dictation
 
 import (
+	"regexp"
 	"strings"
 )
 
@@ -77,9 +78,10 @@ type Event struct {
 // Session ist ein laufendes Diktat an ein Ziel (App/Feld-Bezeichnung
 // nur als Kontext, die Maschine führt nichts aus).
 type Session struct {
-	active bool
-	target string
-	text   string // gesamter bisheriger Diktattext
+	active  bool
+	target  string
+	text    string // gesamter bisheriger Diktattext
+	emitted int    // Runen davon, die schon im Zielfeld stehen (Sync-Stand)
 }
 
 // Start beginnt ein Diktat. target ist ein freier Kontextname
@@ -88,6 +90,46 @@ func (s *Session) Start(target string) {
 	s.active = true
 	s.target = target
 	s.text = ""
+	s.emitted = 0
+}
+
+// startPattern erkennt den Diktat-Start am Äußerungsanfang:
+// „Diktat an Claude: …“, „Diktat an Codex“, „Diktat: …“.
+// Bewusst verankert: „Das Diktat ist fertig“ startet nichts, und das
+// Einmal-Diktat „diktiere …“ läuft über einen anderen Pfad.
+var startPattern = regexp.MustCompile(`(?i)^diktat(?:\s+an\s+([\p{L}0-9_-]+))?\s*[:\-]?\s*(.*)$`)
+
+// ParseStart zerlegt eine mögliche Start-Äußerung in Ziel und
+// optionalen ersten Text. ok=false: kein Diktat-Start.
+func ParseStart(sentence string) (target, rest string, ok bool) {
+	m := startPattern.FindStringSubmatch(strings.TrimSpace(sentence))
+	if m == nil {
+		return "", "", false
+	}
+	target = m[1]
+	if target == "" {
+		target = "aktuelles Feld"
+	}
+	return target, strings.TrimSpace(m[2]), true
+}
+
+// Sync liefert die Differenz zwischen Sitzungs-Text und dem, was
+// bereits im Zielfeld steht: anzuhängender Text und Zahl der am Ende
+// zu löschenden Runen (nach „letzten Satz streichen“ / Verwerfen).
+// Alle Textänderungen der Maschine passieren am Ende (Anhängen,
+// letzten Satz entfernen, alles leeren) — deshalb ist die Differenz
+// immer ein Suffix-Vorgang. Nach dem Aufruf gilt der Stand als
+// synchronisiert.
+func (s *Session) Sync() (appendText string, deleteRunes int) {
+	cur := []rune(s.text)
+	switch {
+	case len(cur) > s.emitted:
+		appendText = string(cur[s.emitted:])
+	case len(cur) < s.emitted:
+		deleteRunes = s.emitted - len(cur)
+	}
+	s.emitted = len(cur)
+	return appendText, deleteRunes
 }
 
 // Active meldet, ob ein Diktat läuft.

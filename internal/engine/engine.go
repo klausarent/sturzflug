@@ -18,6 +18,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/config"
 	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/decision"
+	"github.com/klausarent/sturzflug/internal/dictation"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/journal"
 	"github.com/klausarent/sturzflug/internal/liveguard"
@@ -76,6 +77,11 @@ type Engine struct {
 	chain    *voicepath.Chain
 	gateMu   sync.Mutex
 	lastGate speakergate.Assessment
+
+	// Diktat-Modus (dictation.Session): solange aktiv, geht jede
+	// Äußerung in die Sitzung statt in die Befehls-Lane.
+	dictMu  sync.Mutex
+	dictSes *dictation.Session
 
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
@@ -663,6 +669,14 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 	// app start or delete can leave this path.
 	if e.cfg.CompareMode {
 		e.compareHandle(ctx, turnID, sentence)
+		e.refreshIdleHUD()
+		return
+	}
+
+	// Diktat-Modus: aktive Sitzung schluckt jede Äußerung als Text
+	// oder Steuerphrase der Sitzung; ein Start („Diktat an Claude“)
+	// beginnt sie. „Luno Pause“ wurde weiter oben schon behandelt.
+	if e.handleDictationTurn(ctx, turnID, sentence, tStart) {
 		e.refreshIdleHUD()
 		return
 	}
