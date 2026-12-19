@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -119,6 +120,7 @@ type Note struct {
 
 // Store hält offene Punkte (I-09/I-10), JSON neben der Config.
 type Store struct {
+	mu    sync.Mutex
 	path  string
 	Notes []Note `json:"notes"`
 }
@@ -145,7 +147,10 @@ func (s *Store) Save() error {
 	if s.path == "" {
 		return fmt.Errorf("intention: kein Pfad gesetzt")
 	}
-	data, err := json.MarshalIndent(s, "", "  ")
+	s.mu.Lock()
+	snapshot := &Store{path: s.path, Notes: append([]Note(nil), s.Notes...)}
+	s.mu.Unlock()
+	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -172,6 +177,12 @@ func (s *Store) Save() error {
 // Add merkt eine Aufgabe. Doppelte offene Aufgabe wird nicht
 // doppelt angelegt (I-07: pausierte Aufgabe nicht doppelt führen).
 func (s *Store) Add(task, when string, at time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addLocked(task, when, at)
+}
+
+func (s *Store) addLocked(task, when string, at time.Time) bool {
 	for _, n := range s.Notes {
 		if !n.Done && strings.EqualFold(n.Task, task) {
 			return false
@@ -183,6 +194,8 @@ func (s *Store) Add(task, when string, at time.Time) bool {
 
 // Open gibt die offenen Punkte in Reihenfolge zurück.
 func (s *Store) Open() []Note {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []Note
 	for _, n := range s.Notes {
 		if !n.Done {

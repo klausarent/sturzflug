@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Profile ist ein Chrome-Profil: Verzeichnisname im Chrome-User-Data-
@@ -41,6 +42,7 @@ type Mapping struct {
 
 // Store ist die gelernte Zuordnungsliste.
 type Store struct {
+	mu       sync.Mutex
 	path     string
 	Mappings []Mapping `json:"mappings"`
 }
@@ -67,7 +69,10 @@ func (s *Store) Save() error {
 	if s.path == "" {
 		return fmt.Errorf("chromeprofile: kein Pfad gesetzt")
 	}
-	data, err := json.MarshalIndent(s, "", "  ")
+	s.mu.Lock()
+	snapshot := &Store{path: s.path, Mappings: append([]Mapping(nil), s.Mappings...)}
+	s.mu.Unlock()
+	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -117,6 +122,12 @@ type Result struct {
 // Projektname oder Alias stimmt (gefaltet) überein. Teilwort-Treffer
 // sind nur Kandidaten, nie eine stille Auswahl.
 func (s *Store) Resolve(spoken string) Result {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resolveLocked(spoken)
+}
+
+func (s *Store) resolveLocked(spoken string) Result {
 	q := fold(spoken)
 	if q == "" {
 		return Result{Resolution: Unknown}
@@ -154,6 +165,12 @@ func (s *Store) Resolve(spoken string) Result {
 // Learn speichert die Zuordnung für ein Projekt (aus der einmaligen
 // Rückfrage) und ersetzt eine vorhandene Zuordnung desselben Projekts.
 func (s *Store) Learn(project string, profile Profile, aliases ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.learnLocked(project, profile, aliases...)
+}
+
+func (s *Store) learnLocked(project string, profile Profile, aliases ...string) {
 	for i := range s.Mappings {
 		if fold(s.Mappings[i].Project) == fold(project) {
 			s.Mappings[i].Profile = profile
@@ -170,7 +187,9 @@ func (s *Store) Learn(project string, profile Profile, aliases ...string) {
 // zugeordneten abweicht (N-01). nil = kein Konflikt oder keine
 // Zuordnung (dann entscheidet Resolve/Rückfrage, nicht der Konflikt).
 func (s *Store) Conflict(spokenProject, activeProfileDir string) *Mapping {
-	res := s.Resolve(spokenProject)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res := s.resolveLocked(spokenProject)
 	if res.Resolution != Exact {
 		return nil
 	}

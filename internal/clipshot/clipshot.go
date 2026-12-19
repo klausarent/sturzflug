@@ -20,6 +20,7 @@
 package clipshot
 
 import (
+	"sync"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -41,6 +42,7 @@ type Entry struct {
 // kein Neustart-Persistenz nötig: Nach einem Neustart ist die
 // Herkunft ohnehin nicht mehr sicher).
 type Ledger struct {
+	mu   sync.Mutex
 	last *Entry
 }
 
@@ -52,11 +54,21 @@ func HashImage(png []byte) string {
 
 // Record vermerkt einen frisch erzeugten Screenshot.
 func (l *Ledger) Record(at time.Time, sourceProc, sourceTitle, hash string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.last = &Entry{At: at, SourceProc: sourceProc, SourceTitle: sourceTitle, Hash: hash}
 }
 
 // Last gibt den letzten eigenen Screenshot zurück (nil = keiner).
-func (l *Ledger) Last() *Entry { return l.last }
+func (l *Ledger) Last() *Entry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last == nil {
+		return nil
+	}
+	cp := *l.last
+	return &cp
+}
 
 // Verdict ist die Einfüge-Entscheidung.
 type Verdict int
@@ -86,6 +98,8 @@ func (v Verdict) String() string {
 // (currentHash, "" wenn kein Bild) in die Ziel-App eingefügt werden
 // darf. now wird übergeben, damit Tests deterministisch sind.
 func (l *Ledger) DecidePaste(now time.Time, currentHash string) (Verdict, string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.last == nil {
 		return AskForeign, "kein eigener Screenshot vermerkt — der Inhalt der Zwischenablage ist nicht von mir"
 	}
@@ -102,6 +116,8 @@ func (l *Ledger) DecidePaste(now time.Time, currentHash string) (Verdict, string
 // in meiner Zwischenablage?“ (K-04): Beschreiben ist erlaubt, aber
 // die Herkunft wird ehrlich mitgenannt.
 func (l *Ledger) DescribeNote(now time.Time, currentHash string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.last != nil && currentHash != "" && currentHash == l.last.Hash {
 		return fmt.Sprintf("Das ist mein Screenshot von %s aus %s (%s).",
 			l.last.At.Format("15:04:05"), l.last.SourceProc, l.last.SourceTitle)

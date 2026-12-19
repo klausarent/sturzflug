@@ -112,19 +112,23 @@ func (l *PatternLog) RoutineFor(pattern string) (Routine, bool) {
 // (I-08: „Nein, ich meinte nicht die Rechnung, sondern das
 // Angebot“). Die alte Aufgabe wird nirgends weiterverfolgt.
 func (s *Store) Replace(oldTask, newTask, when string, at time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i, n := range s.Notes {
 		if !n.Done && strings.EqualFold(n.Task, oldTask) {
 			s.Notes[i].Done = true
-			return s.Add(newTask, when, at)
+			return s.addLocked(newTask, when, at)
 		}
 	}
-	return s.Add(newTask, when, at)
+	return s.addLocked(newTask, when, at)
 }
 
 // SetPaused pausiert/setzt eine Aufgabe fort (I-07 Unterbrechung).
 // Pausierte Aufgaben bleiben offen und in der Summary sichtbar,
 // werden aber als pausiert markiert statt doppelt geführt.
 func (s *Store) SetPaused(task string, paused bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i, n := range s.Notes {
 		if !n.Done && strings.EqualFold(n.Task, task) {
 			s.Notes[i].Paused = paused
