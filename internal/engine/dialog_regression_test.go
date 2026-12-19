@@ -195,11 +195,11 @@ func TestClickFocusGateBlocksTypingOnMismatch(t *testing.T) {
 
 func TestIsSafePostClickFocus(t *testing.T) {
 	cases := []struct {
-		name       string
-		foc        win32.FocusedUIA
-		err        error
-		target     string
-		nextKind   router.ActionKind
+		name        string
+		foc         win32.FocusedUIA
+		err         error
+		target      string
+		nextKind    router.ActionKind
 		wantAllowed bool
 	}{
 		{"antigravity_chatbox_combobox", win32.FocusedUIA{Found: true, ControlType: 50003, Name: "Message input"}, nil, "Chatbox", router.ActionTypeText, true},

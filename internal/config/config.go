@@ -68,15 +68,15 @@ type Config struct {
 	// ("gemini", default) and the local chain ("local": speaker gate →
 	// Transcribe 2 Nano → name correction). Gemini Live is unaffected
 	// and stays the comparison baseline.
-	VoiceSTTProvider string `json:"voice_stt_provider"` // "gemini" (default) or "local"
-	LocalSTTBaseURL  string `json:"local_stt_base_url"` // default http://127.0.0.1:18490
-	LocalSTTModel    string `json:"local_stt_model"`    // default cohere-transcribe-2-nano
+	VoiceSTTProvider string `json:"voice_stt_provider"`          // "gemini" (default) or "local"
+	LocalSTTBaseURL  string `json:"local_stt_base_url"`          // default http://127.0.0.1:18490
+	LocalSTTModel    string `json:"local_stt_model"`             // default cohere-transcribe-2-nano
 	LocalSTTCommand  string `json:"local_stt_command,omitempty"` // process adapter instead of HTTP when set
 	LocalSTTArgs     string `json:"local_stt_args,omitempty"`    // space-separated args for the command
 
 	// Speaker gate (ECAPA service, optional, only with enrollment).
-	SpeakerGateEnabled       bool    `json:"speaker_gate_enabled"` // default false
-	SpeakerGateURL           string  `json:"speaker_gate_url"`     // default http://127.0.0.1:18491
+	SpeakerGateEnabled       bool    `json:"speaker_gate_enabled"`        // default false
+	SpeakerGateURL           string  `json:"speaker_gate_url"`            // default http://127.0.0.1:18491
 	SpeakerGatePassThreshold float64 `json:"speaker_gate_pass_threshold"` // default 0.35
 	SpeakerGateDropThreshold float64 `json:"speaker_gate_drop_threshold"` // default 0.15
 
@@ -113,41 +113,41 @@ type Config struct {
 // Default returns sensible German-first defaults for Windows 11.
 func Default() Config {
 	return Config{
-		LiveMode:              "auto",
-		GeminiLiveModel:       "models/gemini-4-live",
-		STTProvider:           "cf-whisper",
-		STTModel:              "@cf/openai/whisper-large-v3-turbo",
-		Language:              "de",
-		ClefModel:             "@cf/cloudflare/clef-2",
-		GrounderMaxW:          960,
-		GrounderMaxH:          600,
-		GrounderQuality:       75,
-		PlannerMode:           "auto",
-		LocalSelectorMode:     "active",
-		OllamaURL:             "http://127.0.0.1:11434",
-		OllamaModel:           "qwen2.5:3b",
-		CFPlannerModel:        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-		CompareMode:           false,
-		CompareBaseURL:        "http://127.0.0.1:18470/v1",
-		CompareModel:          "luno-test",
-		CompareTimeoutSeconds: 5,
-		VoiceSTTProvider:      "gemini",
-		LocalSTTBaseURL:       "http://127.0.0.1:18490",
-		LocalSTTModel:         "cohere-transcribe-2-nano",
-		SpeakerGateEnabled:    false,
-		SpeakerGateURL:        "http://127.0.0.1:18491",
+		LiveMode:                 "auto",
+		GeminiLiveModel:          "models/gemini-4-live",
+		STTProvider:              "cf-whisper",
+		STTModel:                 "@cf/openai/whisper-large-v3-turbo",
+		Language:                 "de",
+		ClefModel:                "@cf/cloudflare/clef-2",
+		GrounderMaxW:             960,
+		GrounderMaxH:             600,
+		GrounderQuality:          75,
+		PlannerMode:              "auto",
+		LocalSelectorMode:        "active",
+		OllamaURL:                "http://127.0.0.1:11434",
+		OllamaModel:              "qwen2.5:3b",
+		CFPlannerModel:           "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		CompareMode:              false,
+		CompareBaseURL:           "http://127.0.0.1:18470/v1",
+		CompareModel:             "luno-test",
+		CompareTimeoutSeconds:    5,
+		VoiceSTTProvider:         "gemini",
+		LocalSTTBaseURL:          "http://127.0.0.1:18490",
+		LocalSTTModel:            "cohere-transcribe-2-nano",
+		SpeakerGateEnabled:       false,
+		SpeakerGateURL:           "http://127.0.0.1:18491",
 		SpeakerGatePassThreshold: 0.35,
 		SpeakerGateDropThreshold: 0.15,
-		PurchaseThresholdEUR:  50,
-		WakeMode:              true,
-		WakeWord:              "luno",
-		DryRun:                false,
-		ShowOverlay:           true,
-		PrivacyGuard:          true,
-		SaveLastClick:         true,
-		AudioDeviceID:         -1,
-		PTTPostRollMs:         250,
-		TakeoverPxDelta:       22,
+		PurchaseThresholdEUR:     50,
+		WakeMode:                 true,
+		WakeWord:                 "luno",
+		DryRun:                   false,
+		ShowOverlay:              true,
+		PrivacyGuard:             true,
+		SaveLastClick:            true,
+		AudioDeviceID:            -1,
+		PTTPostRollMs:            250,
+		TakeoverPxDelta:          22,
 
 		ConversationMemory:            true,
 		ConversationBudgetChars:       1200,

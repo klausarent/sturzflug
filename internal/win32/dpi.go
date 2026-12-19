@@ -21,8 +21,8 @@ const (
 )
 
 var (
-	modUser32  = windows.NewLazySystemDLL("user32.dll")
-	modShcore  = windows.NewLazySystemDLL("shcore.dll")
+	modUser32   = windows.NewLazySystemDLL("user32.dll")
+	modShcore   = windows.NewLazySystemDLL("shcore.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	procSetProcessDpiAwarenessContext = modUser32.NewProc("SetProcessDpiAwarenessContext")

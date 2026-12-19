@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klausarent/sturzflug/internal/chromeprofile"
+	"github.com/klausarent/sturzflug/internal/clipshot"
 	"github.com/klausarent/sturzflug/internal/config"
 	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/decision"
@@ -83,6 +85,12 @@ type Engine struct {
 	// Äußerung in die Sitzung statt in die Befehls-Lane.
 	dictMu  sync.Mutex
 	dictSes *dictation.Session
+
+	// Nacht-Flüsse (nightflows.go): Chrome-Profile + Screenshot-Ledger,
+	// lazy geladen/erzeugt.
+	nightMu        sync.Mutex
+	chromeProfiles *chromeprofile.Store
+	clipShots      *clipshot.Ledger
 
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
@@ -678,6 +686,14 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 	// oder Steuerphrase der Sitzung; ein Start („Diktat an Claude“)
 	// beginnt sie. „Luno Pause“ wurde weiter oben schon behandelt.
 	if e.handleDictationTurn(ctx, turnID, sentence, tStart) {
+		e.refreshIdleHUD()
+		return
+	}
+
+	// Chrome-Profil- und Screenshot-Flüsse (deterministisch gegatet,
+	// nightflows.go). Vor dem Literal-Diktat, weil „schreib dazu:“
+	// Teil des Screenshot-Auftrags ist (K-03).
+	if e.handleNightFlowTurn(ctx, turnID, sentence) {
 		e.refreshIdleHUD()
 		return
 	}

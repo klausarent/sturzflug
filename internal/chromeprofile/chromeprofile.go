@@ -36,6 +36,7 @@ type Mapping struct {
 	Project string   `json:"project"`
 	Aliases []string `json:"aliases,omitempty"`
 	Profile Profile  `json:"profile"`
+	URL     string   `json:"url,omitempty"` // optionale Zielseite (Backend), sonst nur Profil öffnen
 }
 
 // Store ist die gelernte Zuordnungsliste.

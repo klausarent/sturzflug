@@ -17,17 +17,17 @@ import (
 )
 
 const (
-	waveMapper        = ^uintptr(0) // (UINT)-1
-	waveFormatPCM     = 1
-	callbackEvent     = 0x00050000
-	whdrDone          = 0x00000001
-	whdrPrepared      = 0x00000002
-	mmSysErrNoError   = 0
-	targetSampleRate  = 16000
-	chunkMs           = 40
-	numWaveBuffers    = 8
-	preRollSamples    = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Luno"/"Öff...") is never clipped
-	maxCaptureSamples = targetSampleRate * 14
+	waveMapper         = ^uintptr(0) // (UINT)-1
+	waveFormatPCM      = 1
+	callbackEvent      = 0x00050000
+	whdrDone           = 0x00000001
+	whdrPrepared       = 0x00000002
+	mmSysErrNoError    = 0
+	targetSampleRate   = 16000
+	chunkMs            = 40
+	numWaveBuffers     = 8
+	preRollSamples     = targetSampleRate * 2 / 5 // 400 ms so first syllable ("Luno"/"Öff...") is never clipped
+	maxCaptureSamples  = targetSampleRate * 14
 	vadSilenceChunks   = 11 // 11 * 40ms = 440 ms trailing silence ends a hands-free utterance
 	vadOnsetChunks     = 2  // 2 * 40ms = 80 ms speech onset debounce
 	vadMinSpeechChunks = 6  // >= 240 ms of active speech required (ignores brief keyboard taps / clicks)
@@ -135,13 +135,13 @@ type AudioRecorder struct {
 	stopCh  chan struct{}
 	doneCh  chan struct{}
 
-	mu         sync.Mutex
-	sessionID  uint64
-	recording  bool
-	preRoll    []int16
-	captured   []int16
-	lastRMS    float64
-	nextBuf    int
+	mu        sync.Mutex
+	sessionID uint64
+	recording bool
+	preRoll   []int16
+	captured  []int16
+	lastRMS   float64
+	nextBuf   int
 
 	// Continuous hands-free VAD + realtime PCM streaming state
 	wakeVADEnabled bool

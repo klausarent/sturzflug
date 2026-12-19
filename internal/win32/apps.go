@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	swRestore             = 9
-	asfwAny               = ^uintptr(0)
-	processQueryLimited   = 0x1000
+	swRestore           = 9
+	asfwAny             = ^uintptr(0)
+	processQueryLimited = 0x1000
 )
 
 var (
@@ -244,6 +244,30 @@ func OpenSafeURL(rawURL string) error {
 		return fmt.Errorf("ShellExecuteW(%s) fehlgeschlagen (code=%d): %w", u.String(), r, err)
 	}
 	return nil
+}
+
+// OpenChromeProfile startet Chrome mit --profile-directory (Katalog
+// C-01): deterministischer Profilwechsel ohne UI-Klicks. args kommt
+// aus chromeprofile.Plan; hier wird nur noch validiert, dass das
+// erste Argument wirklich ein Profil-Verzeichnis ist und eine
+// optionale URL http/https ist — kein beliebiger Chrome-Schalter
+// darf über diesen Pfad laufen.
+func OpenChromeProfile(args []string) error {
+	if len(args) == 0 || len(args) > 2 || !strings.HasPrefix(args[0], "--profile-directory=") {
+		return fmt.Errorf("ungültige Chrome-Profil-Argumente: %v", args)
+	}
+	dir := strings.TrimPrefix(args[0], "--profile-directory=")
+	if dir == "" || strings.ContainsAny(dir, `\/:*?"<>|`) {
+		return fmt.Errorf("ungültiges Profil-Verzeichnis: %q", dir)
+	}
+	if len(args) == 2 {
+		u, err := url.Parse(strings.TrimSpace(args[1]))
+		if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
+			return fmt.Errorf("nur http/https-URLs erlaubt: %q", args[1])
+		}
+	}
+	cmd := exec.Command("cmd", append([]string{"/c", "start", "", "chrome"}, args...)...)
+	return cmd.Start()
 }
 
 // TopWindowSummary describes a visible top-level desktop window for planner context.

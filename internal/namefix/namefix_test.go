@@ -5,17 +5,17 @@ import "testing"
 func TestCorrectSingleTokenBends(t *testing.T) {
 	c := New(nil)
 	cases := map[string]string{
-		"Öffne Notamsin":        "Öffne notamsign",
-		"Zeig mir Antigraviti":  "Zeig mir Antigravity",
-		"Geh zu Rückenwint":     "Geh zu Rückenwind",
-		"Öffne das Klaus OS":    "Öffne das Klaus OS", // exakte Faltung, unberührt
-		"notamsign öffnen":      "notamsign öffnen",   // exakt, unberührt
-		"Öffne Netco":           "Öffne Netco",        // Faltung exakt (case egal)
-		"Öffne Chrome":          "Öffne Chrome",       // kein bekannter Begriff
-		"Schreib einen Text":    "Schreib einen Text", // normale Wörter unberührt
-		"Klaus, öffne das":      "Klaus, öffne das",   // „Klaus“ ist kein „KlausOS“
-		"Geh ins Fenster":       "Geh ins Fenster",
-		"Meoluna starten":       "Meoluna starten", // exakt
+		"Öffne Notamsin":       "Öffne notamsign",
+		"Zeig mir Antigraviti": "Zeig mir Antigravity",
+		"Geh zu Rückenwint":    "Geh zu Rückenwind",
+		"Öffne das Klaus OS":   "Öffne das Klaus OS", // exakte Faltung, unberührt
+		"notamsign öffnen":     "notamsign öffnen",   // exakt, unberührt
+		"Öffne Netco":          "Öffne Netco",        // Faltung exakt (case egal)
+		"Öffne Chrome":         "Öffne Chrome",       // kein bekannter Begriff
+		"Schreib einen Text":   "Schreib einen Text", // normale Wörter unberührt
+		"Klaus, öffne das":     "Klaus, öffne das",   // „Klaus“ ist kein „KlausOS“
+		"Geh ins Fenster":      "Geh ins Fenster",
+		"Meoluna starten":      "Meoluna starten", // exakt
 	}
 	for in, want := range cases {
 		got, _ := c.Correct(in)
