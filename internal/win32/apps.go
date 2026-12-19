@@ -154,6 +154,24 @@ func MatchKnownApp(query string) (string, bool) {
 	return "", false
 }
 
+// AppProcesses returns the known process names for an app alias
+// (e.g. "excel" -> ["excel.exe"]), or nil if the app is unknown.
+// Used by the deterministic goal check: after open_app, the
+// foreground process must be one of these.
+func AppProcesses(appName string) []string {
+	q := strings.ToLower(strings.TrimSpace(appName))
+	for _, spec := range knownApps {
+		for _, a := range spec.aliases {
+			if q == a {
+				out := make([]string, len(spec.procNames))
+				copy(out, spec.procNames)
+				return out
+			}
+		}
+	}
+	return nil
+}
+
 // OpenOrFocusApp brings an existing window of appName to the foreground or launches it.
 func OpenOrFocusApp(appName string) (string, error) {
 	q := strings.ToLower(strings.TrimSpace(appName))

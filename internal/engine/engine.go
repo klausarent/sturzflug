@@ -18,6 +18,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/config"
 	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/decision"
+	"github.com/klausarent/sturzflug/internal/goalcheck"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/journal"
 	"github.com/klausarent/sturzflug/internal/liveguard"
@@ -1579,6 +1580,7 @@ func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr
 type plannerScreenState struct {
 	hwnd       uintptr
 	procName   string
+	title      string // Fenstertitel des Vordergrundfensters (für die Zielprüfung)
 	screenCtx  string
 	idMap      map[int]win32.UIAElement
 	capturedAt time.Time // Snapshot-Zeitpunkt für das abort_stale-Gate
@@ -1689,6 +1691,7 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 		return plannerScreenState{
 			hwnd:       fg.HWND,
 			procName:   fg.ProcessName,
+			title:      fg.Title,
 			screenCtx:  planner.FormatScreenContext("[geschütztes Fenster]", "", openWins, nil),
 			idMap:      map[int]win32.UIAElement{},
 			capturedAt: capturedAt,
@@ -1753,6 +1756,7 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 	return plannerScreenState{
 		hwnd:       fg.HWND,
 		procName:   fg.ProcessName,
+		title:      fg.Title,
 		screenCtx:  planner.FormatScreenContext(activeTitle, focusedDesc, openWins, elems),
 		idMap:      idMap,
 		capturedAt: capturedAt,
@@ -1765,6 +1769,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 	defer e.hooks.SetPlanActive(false)
 
 	var executedSummary []string
+	var executedSteps []planner.Step // für die deterministische Zielprüfung (goalderive.go)
 	guard := &loopguard.Tracker{}
 	prevFingerprint := ""
 	var lastActionAt time.Time
@@ -1839,14 +1844,39 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 				fmt.Printf("[PLAN] Keine eindeutige Aktion für %q (%s)\n", utterance, provider)
 				return nil
 			}
+			// Deterministische Zielprüfung vor jeder Fertig-Akzeptanz:
+			// Ist der Endzustand maschinell prüfbar (goalcheck), zählt
+			// der Beweis, nicht die Modell-Einschätzung. Reached beendet
+			// sofort; ein hartes NotReached (z. B. falscher Vordergrund-
+			// Prozess nach open_app) darf nie als „fertig“ durchgehen.
+			hardUnmet := ""
+			if dg, ok := deriveGoal(executedSteps); ok {
+				res := goalcheck.Evaluate(dg.goal, goalView(screen))
+				switch {
+				case res.Status == goalcheck.Reached:
+					fmt.Printf("[PLAN] Ziel deterministisch bestätigt: %s\n", dg.goal.Desc)
+					return nil
+				case res.Status == goalcheck.NotReached && dg.hard:
+					hardUnmet = res.Reason
+					fmt.Printf("[PLAN] Zielprüfung: nachweislich nicht erreicht (%s)\n", res.Reason)
+				default:
+					fmt.Printf("[PLAN] Zielprüfung ohne hartes Urteil (%s: %s)\n", res.Status, res.Reason)
+				}
+			}
 			// The model may not silently declare a multi-step task done
 			// after one click. First empty plan triggers an explicit goal
 			// check on a fresh snapshot; only the second is accepted.
 			if j := decision.JudgeEmptyPlan(guard.EmptyPlanAfterAction()); j.Verdict != decision.Done {
 				fmt.Println("[PLAN] Leerer Plan nach Aktion — ausdrückliche Zielprüfung statt stillem Ende")
 				goalCheckNote = "Du hast eben keinen Schritt vorgeschlagen, obwohl die Aufgabe möglicherweise nicht fertig ist. Sieh dir den Bildschirm genau an: Ist das Ziel wirklich erreicht, antworte []. Sonst mache den nächsten Schritt."
+				if hardUnmet != "" {
+					goalCheckNote = "Die automatische Zielprüfung zeigt: " + hardUnmet + ". Das Ziel ist damit nachweislich NICHT erreicht. Sieh dir den Bildschirm an und mache den Schritt, der das Ziel wirklich herstellt."
+				}
 				lastActionAt = time.Now()
 				continue
+			}
+			if hardUnmet != "" {
+				return fmt.Errorf("Ziel nachweislich nicht erreicht: %s", hardUnmet)
 			}
 			fmt.Println("[PLAN] Ziel nach Prüfung als erreicht akzeptiert (done)")
 			return nil
@@ -1892,6 +1922,7 @@ func (e *Engine) runPlannedTask(ctx context.Context, ep uint64, utterance string
 				return nil
 			}
 			fmt.Printf("  [%d/%d] %s", i+1, len(steps), st.Op)
+			executedSteps = append(executedSteps, st)
 			switch st.Op {
 			case "open_app":
 				expectWindowSwitch = true
