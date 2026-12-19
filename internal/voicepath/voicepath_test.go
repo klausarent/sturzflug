@@ -25,6 +25,36 @@ func TestPauseState(t *testing.T) {
 	}
 }
 
+// Codex P0: Pause merkt sich den vorherigen Modus, Resume gibt ihn
+// zurück, und jede Transition erhöht die Generation (späte Antworten
+// älterer Generationen sind damit erkennbar veraltet).
+func TestPauseStateModeAndGeneration(t *testing.T) {
+	p := &PauseState{}
+	p.PauseWithMode(false, "handsfree")
+	if !p.Paused() || p.Mode() != "handsfree" {
+		t.Fatalf("Modus muss gespeichert sein: %q", p.Mode())
+	}
+	g1 := p.Generation()
+	if g1 == 0 {
+		t.Fatal("Generation muss nach Pause > 0 sein")
+	}
+	// Erneutes Pausieren darf den ursprünglichen Modus nicht überschreiben.
+	p.PauseWithMode(true, "ptt")
+	if p.Mode() != "handsfree" {
+		t.Fatalf("zweite Pause darf den Modus nicht ersetzen: %q", p.Mode())
+	}
+	if prev := p.Resume(); prev != "handsfree" {
+		t.Fatalf("Resume muss den vorherigen Modus zurückgeben, got %q", prev)
+	}
+	if p.Generation() <= g1 {
+		t.Fatal("Resume muss die Generation erhöhen")
+	}
+	p.PauseWithMode(true, "ptt")
+	if prev := p.Resume(); prev != "ptt" {
+		t.Fatalf("neue Pause braucht neuen Modus, got %q", prev)
+	}
+}
+
 func TestIsPauseCommand(t *testing.T) {
 	yes := []string{"Luno Pause", "Pause", "Luno, mach Pause!", "Mikrofon aus", "luno pause"}
 	for _, s := range yes {
@@ -100,6 +130,9 @@ func TestChainGateErrorBecomesMark(t *testing.T) {
 	}
 	if out.Gate.Zone != speakergate.ZoneMark || out.Text != "Öffne Chrome" {
 		t.Fatalf("Gate-Fehler muss ZoneMark + Durchlauf ergeben: %+v", out)
+	}
+	if !out.Gate.Degraded {
+		t.Fatal("Gate-Fehler muss als Degraded markiert sein (kein Dienst-Urteil)")
 	}
 }
 

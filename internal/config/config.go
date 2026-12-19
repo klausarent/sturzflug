@@ -89,6 +89,14 @@ type Config struct {
 	// Entscheidung; das Gate-Verhalten folgt in M3).
 	PurchaseThresholdEUR float64 `json:"purchase_threshold_eur"` // default 50
 
+	// NightFlowsEnabled schaltet die Engine-Anbindung von
+	// Chrome-Profil-Wechsel (chromeprofile) und Screenshot-Einfügen
+	// (clipshot) frei. Standard AUS (Codex P0, 2026-12-19): beide
+	// Integrationen sind noch nicht auf echter Windows-Hardware
+	// verifiziert (Clipboard CF_DIB, Profilstart); erst nach dem
+	// Runtime-Nachweis mit Klaus (3×-Regel) ausdrücklich aktivieren.
+	NightFlowsEnabled bool `json:"night_flows_enabled"`
+
 	// FeedbackMode: "overlay", "tts" or "both" (default: overlay
 	// always, tone for questions/confirmations/errors).
 	FeedbackMode string `json:"feedback_mode,omitempty"`
@@ -429,6 +437,62 @@ func Load(customPath string) (Config, error) {
 // the local chain (gate → Transcribe 2 → name correction).
 func (c Config) UseLocalVoicePath() bool {
 	return strings.EqualFold(strings.TrimSpace(c.VoiceSTTProvider), "local")
+}
+
+// AudioRoute ist der EINE wirksame Eingabepfad einer Sitzung. Er wird
+// vor jeder Aufnahme bestimmt und für Startprüfung, Anzeige, PTT und
+// Freihand gleichermaßen verwendet (Codex P0, 2026-12-19: die lokale
+// Auswahl konnte übergangen werden — auto + Gemini-Key landete trotz
+// voice_stt_provider=local bei Gemini Live, cf-nova3 konnte die
+// lokale Auswahl im Freihandmodus ersetzen).
+type AudioRoute int
+
+const (
+	// RouteClassic: klassische Pipeline mit cfg.STTProvider.
+	RouteClassic AudioRoute = iota
+	// RouteGeminiLive: natives Gemini Live (Audio geht an Google).
+	RouteGeminiLive
+	// RouteLocal: lokale Kette (Gate → Transcribe 2 → Namenskorrektur).
+	// Kein Audio verlässt den Rechner; ein Cloud-Fallback existiert
+	// auf dieser Route nicht — bei STT-Ausfall bricht die Erkennung
+	// ab statt auszuweichen.
+	RouteLocal
+)
+
+func (r AudioRoute) String() string {
+	switch r {
+	case RouteGeminiLive:
+		return "gemini-live"
+	case RouteLocal:
+		return "lokal"
+	default:
+		return "klassisch"
+	}
+}
+
+// AudioRoute bestimmt den wirksamen Eingabepfad und meldet
+// widersprüchliche Auswahl als Fehler, statt still einen anderen
+// Pfad zu nehmen: Lokale Auswahl + Gemini Live ist ein Konflikt
+// (Live-Modus auf "off"/"classic" setzen), kein Fallback.
+func (c Config) AudioRoute() (AudioRoute, error) {
+	if c.UseLocalVoicePath() {
+		if c.UseGeminiLive() {
+			return RouteClassic, errors.New("widersprüchliche Audio-Auswahl: voice_stt_provider=local, aber Gemini Live ist aktiv (live_mode/GEMINI_API_KEY) — live_mode auf \"off\" oder \"classic\" setzen, damit kein Audio in die Cloud geht")
+		}
+		return RouteLocal, nil
+	}
+	if c.UseGeminiLive() {
+		return RouteGeminiLive, nil
+	}
+	return RouteClassic, nil
+}
+
+// ClassicRealtimeStream meldet, ob der klassische Freihandmodus den
+// Cloudflare-Echtzeit-Stream (cf-nova3) nutzen darf. Bei lokaler
+// Auswahl ist der Stream IMMER aus: Transkripte kämen sonst direkt
+// aus der Cloud und würden die lokale Kette umgehen.
+func (c Config) ClassicRealtimeStream() bool {
+	return c.WakeMode && c.STTProvider == "cf-nova3" && c.HasCloudflare() && !c.UseLocalVoicePath()
 }
 
 // LocalSTTCommandArgs splits the configured process-adapter args.

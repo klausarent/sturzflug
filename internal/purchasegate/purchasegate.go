@@ -99,7 +99,7 @@ func Judge(label, screenText string, thresholdEUR float64) Verdict {
 			// App-Bestätigung statt geratenem Sprach-Ja.
 			v.NeedsAppOK = true
 			v.Reason = "Kaufabschluss ohne lesbaren Betrag: App-Bestätigung nötig, Betrag wird nicht geraten"
-		case amount >= thresholdEUR:
+		case CentsOf(amount) >= CentsOf(thresholdEUR):
 			v.NeedsAppOK = true
 			v.Reason = fmt.Sprintf("Kauf über %.2f € erreicht die eingestellte Schwelle %.2f €: ausdrückliche App-Bestätigung nötig", amount, thresholdEUR)
 		default:
