@@ -1597,6 +1597,8 @@ type plannerScreenState struct {
 	title      string // Fenstertitel des Vordergrundfensters (für die Zielprüfung)
 	screenCtx  string
 	idMap      map[int]win32.UIAElement
+	truncated  bool      // UIA-Snapshot abgeschnitten: Abwesenheit ist kein Beweis (goalcheck)
+	focused    string    // Name des fokussierten Elements, "" wenn unbekannt
 	capturedAt time.Time // Snapshot-Zeitpunkt für das abort_stale-Gate
 }
 
@@ -1721,12 +1723,14 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 	}
 
 	idMap := make(map[int]win32.UIAElement)
+	capped := false // ID-Tabelle bei 128 Elementen gekappt (goalcheck: Abwesenheit dann kein Beweis)
 	var elems []planner.ScreenElement
 	if uiaErr == nil && len(uiaSnap.Elements) > 0 {
 		nextID := 1
 		seenLabel := map[string]int{}
 		for _, el := range uiaSnap.Elements {
 			if nextID > 128 {
+				capped = true
 				break
 			}
 			if el.IsPassword {
@@ -1767,12 +1771,21 @@ func (e *Engine) capturePlannerScreenContext(ctx context.Context) plannerScreenS
 		}
 	}
 
+	focusedName := ""
+	for _, el := range idMap {
+		if el.HasKeyboardFocus {
+			focusedName = strings.TrimSpace(el.Name)
+			break
+		}
+	}
 	return plannerScreenState{
 		hwnd:       fg.HWND,
 		procName:   fg.ProcessName,
 		title:      fg.Title,
 		screenCtx:  planner.FormatScreenContext(activeTitle, focusedDesc, openWins, elems),
 		idMap:      idMap,
+		truncated:  uiaSnap.Truncated || capped,
+		focused:    focusedName,
 		capturedAt: capturedAt,
 	}
 }

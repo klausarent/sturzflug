@@ -13,6 +13,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/buildinfo"
 	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/decision"
+	"github.com/klausarent/sturzflug/internal/goalcheck"
 	"github.com/klausarent/sturzflug/internal/grounding"
 	"github.com/klausarent/sturzflug/internal/live"
 	"github.com/klausarent/sturzflug/internal/liveguard"
@@ -700,9 +701,10 @@ func (e *Engine) executeLiveToolCall(
 		}
 		e.journal.Record(msg, false)
 		e.recordLiveAction(taskID, "open_app", app, fg.ProcessName)
-		return map[string]any{"ok": true, "result": msg, "verified": true, "renumbered": true,
+		return attachLiveGoal(map[string]any{"ok": true, "result": msg, "verified": true, "renumbered": true,
 			"foreground": fg.ProcessName + " — " + fg.Title,
-			"next":       "observe_screen aufrufen, bevor du click_id im neuen Fenster nutzt"}
+			"next":       "observe_screen aufrufen, bevor du click_id im neuen Fenster nutzt"},
+			fc, plannerScreenState{procName: fg.ProcessName, title: fg.Title})
 
 	case "open_url":
 		rawURL := argString(fc.Args, "url")
@@ -713,15 +715,25 @@ func (e *Engine) executeLiveToolCall(
 		if e.dryRun.Load() {
 			return map[string]any{"ok": true, "dry_run": true, "url": rawURL}
 		}
+		stateMu.Lock()
+		beforeURL := *lastScreen
+		stateMu.Unlock()
 		if err := win32.OpenSafeURL(rawURL); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		stateMu.Lock()
-		*lastScreen = plannerScreenState{}
-		stateMu.Unlock()
+		// Kein ungeprüftes ok mehr: Kontroll-Snapshot aufnehmen und
+		// das weiche goalcheck-Ziel (Host sichtbar) auswerten. Der
+		// frische Snapshot geht mit ans Modell, damit es die Seite
+		// wirklich sieht statt Erfolg zu raten.
+		afterURL, changedURL, _ := e.postActionObserveSettle(ctx, stateMu, lastScreen, beforeURL, 600*time.Millisecond)
 		e.journal.Record("URL: "+rawURL, false)
-		e.recordLiveAction(taskID, "open_url", rawURL, "")
-		return map[string]any{"ok": true, "url": rawURL, "renumbered": true}
+		e.recordLiveAction(taskID, "open_url", rawURL, afterURL.procName)
+		out := map[string]any{"ok": true, "url": rawURL, "renumbered": true,
+			"foreground":     afterURL.procName + " — " + afterURL.title,
+			"screen_changed": changedURL, "element_count": len(afterURL.idMap),
+			"screen": afterURL.screenCtx,
+			"next":   "Im frischen Snapshot prüfen, ob die Seite geladen ist; erst dann Ziel als erreicht melden"}
+		return attachLiveGoal(out, fc, afterURL)
 
 	case "type_text":
 		text := argString(fc.Args, "text")
@@ -887,7 +899,7 @@ func (e *Engine) executeLiveToolCall(
 		if known && !changed && !arrived {
 			out["warning"] = outcome
 		}
-		return out
+		return attachLiveGoal(out, fc, after)
 
 	case "hotkey":
 		keys := argStringSlice(fc.Args, "keys")
@@ -938,6 +950,28 @@ func (e *Engine) executeLiveToolCall(
 		fmt.Println(" (unbekanntes Tool)")
 		return map[string]any{"ok": false, "error": "unbekanntes Tool: " + fc.Name}
 	}
+}
+
+// attachLiveGoal hängt das deterministische goalcheck-Verdikt an ein
+// Tool-Ergebnis (goalcheck.LiveGoal). Hart + nachweislich nicht
+// erreicht kippt ok auf false — das Modell darf dann keinen Erfolg
+// melden. Weiche Ziele und Unknown bleiben Warnung/Notiz.
+func attachLiveGoal(out map[string]any, fc live.ToolCall, screen plannerScreenState) map[string]any {
+	goal, hard, ok := goalcheck.LiveGoal(fc.Name, fc.Args, win32.AppProcesses)
+	if !ok {
+		return out
+	}
+	res := goalcheck.Evaluate(goal, goalView(screen))
+	for k, v := range goalcheck.VerdictFields(goal, res, hard) {
+		out[k] = v
+	}
+	if goalcheck.BlocksSuccess(res, hard) {
+		out["ok"] = false
+		out["verified"] = false
+		out["error"] = "Zielprüfung: " + res.Reason + ". Nicht als erledigt melden."
+		out["next"] = "observe_screen aufrufen und prüfen, welches Fenster aktiv ist; Ursache ehrlich melden statt Erfolg zu behaupten"
+	}
+	return out
 }
 
 func argString(args map[string]any, key string) string {

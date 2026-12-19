@@ -63,11 +63,14 @@ func goalView(screen plannerScreenState) goalcheck.View {
 	v := goalcheck.View{
 		Process:     screen.procName,
 		WindowTitle: screen.title,
+		FocusedName: screen.focused,
+		Truncated:   screen.truncated,
 	}
 	for _, el := range screen.idMap {
 		v.Elements = append(v.Elements, goalcheck.Elem{
-			Name: el.Name,
-			Role: uiaTypeLabel(el.ControlType),
+			Name:         el.Name,
+			Role:         uiaTypeLabel(el.ControlType),
+			AutomationID: el.AutomationID,
 		})
 	}
 	return v
