@@ -19,6 +19,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/loopguard"
 	"github.com/klausarent/sturzflug/internal/privacy"
+	"github.com/klausarent/sturzflug/internal/purchasegate"
 	"github.com/klausarent/sturzflug/internal/voicepath"
 	"github.com/klausarent/sturzflug/internal/win32"
 )
@@ -526,6 +527,10 @@ func (e *Engine) executeLiveToolCall(
 			return map[string]any{"ok": false, "verdict": "confirm_required", "reason": j.Reason,
 				"error": j.Message, "next": j.Message}
 		}
+		if out, blocked := e.purchaseGateResult(el.Name, screen.screenCtx); blocked {
+			fmt.Printf(" (#%d %q Kauf-Gate: %s)\n", id, el.Name, out["error"])
+			return out
+		}
 		if isUnexpectedDestructiveElement(el.Name, userUtterance) {
 			fmt.Printf(" (#%d %q blockiert — destruktiv)\n", id, el.Name)
 			return map[string]any{"ok": false, "error": fmt.Sprintf("Sicherheitsstopp: Element %q wirkt destruktiv und wurde nicht explizit verlangt", el.Name)}
@@ -615,6 +620,12 @@ func (e *Engine) executeLiveToolCall(
 		if j := liveguard.JudgeClickTarget(target, userUtterance); !j.Allowed {
 			return map[string]any{"ok": false, "verdict": "confirm_required", "reason": j.Reason,
 				"error": j.Message, "next": j.Message}
+		}
+		stateMu.Lock()
+		screenForGate := lastScreen.screenCtx
+		stateMu.Unlock()
+		if out, blocked := e.purchaseGateResult(target, screenForGate); blocked {
+			return out
 		}
 		if e.liveGuard != nil {
 			if j := e.liveGuard.CheckBefore(liveguard.Action{Tool: "click_target", Target: target, TaskID: taskID}); j.Verdict == liveguard.WarnStuck {
@@ -956,6 +967,20 @@ func (e *Engine) executeLiveToolCall(
 // Tool-Ergebnis (goalcheck.LiveGoal). Hart + nachweislich nicht
 // erreicht kippt ok auf false — das Modell darf dann keinen Erfolg
 // melden. Weiche Ziele und Unknown bleiben Warnung/Notiz.
+// purchaseGateResult prüft einen Klick gegen das Kauf-Gate (N-12):
+// Warenkorb ok, Kaufabschluss immer Bestätigung, über der
+// eingestellten Schwelle nur mit App-Bestätigung.
+func (e *Engine) purchaseGateResult(label, screenCtx string) (map[string]any, bool) {
+	v := purchasegate.Judge(label, screenCtx, e.cfg.PurchaseThresholdEUR)
+	if v.Allowed {
+		return nil, false
+	}
+	return map[string]any{"ok": false, "verdict": "confirm_required",
+		"reason": "purchase_gate", "needs_app_confirmation": v.NeedsAppOK,
+		"amount_eur": v.AmountEUR, "amount_known": v.AmountKnown,
+		"error": v.Reason, "next": "Klaus um Bestätigung bitten; ohne sein Ja nicht klicken"}, true
+}
+
 func attachLiveGoal(out map[string]any, fc live.ToolCall, screen plannerScreenState) map[string]any {
 	goal, hard, ok := goalcheck.LiveGoal(fc.Name, fc.Args, win32.AppProcesses)
 	if !ok {

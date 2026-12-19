@@ -13,6 +13,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/dictation"
 	"github.com/klausarent/sturzflug/internal/intention"
 	"github.com/klausarent/sturzflug/internal/liveguard"
+	"github.com/klausarent/sturzflug/internal/purchasegate"
 	"github.com/klausarent/sturzflug/internal/router"
 	"github.com/klausarent/sturzflug/internal/speakergate"
 	"github.com/klausarent/sturzflug/internal/voicepath"
@@ -146,6 +147,16 @@ func scenarioCatalogNight2() []Result {
 		task.Kind == intention.Task && dated.When == "morgen" &&
 			amb.Kind == intention.Ambiguous &&
 			strings.Contains(storeI.Summary(now), "Rechnung"),
+		""))
+
+	// N-12: Warenkorb erlaubt, Kaufabschluss Bestätigung, über
+	// Schwelle App-Bestätigung, Betrag unbekannt nie geraten.
+	cart := purchasegate.Judge("In den Warenkorb", "Gesamt 129,99 €", 50)
+	buy := purchasegate.Judge("Jetzt kaufen", "Gesamt 129,99 €", 50)
+	unknownAmt := purchasegate.Judge("Jetzt kaufen", "kein Preis", 50)
+	out = append(out, check("kat-n12-purchase-gate",
+		"N-12 Kauf-Gate: Warenkorb ok, Kauf Bestätigung, über Schwelle App-OK",
+		cart.Allowed && !buy.Allowed && buy.NeedsAppOK && !unknownAmt.Allowed && !unknownAmt.AmountKnown,
 		""))
 
 	// 3×-Regel: WAV-Plan wiederholt jeden Fall dreimal, WER misst.
