@@ -30,6 +30,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/chromeprofile"
 	"github.com/klausarent/sturzflug/internal/clipshot"
 	"github.com/klausarent/sturzflug/internal/config"
+	"github.com/klausarent/sturzflug/internal/intention"
 	"github.com/klausarent/sturzflug/internal/router"
 	"github.com/klausarent/sturzflug/internal/wavtest"
 	"github.com/klausarent/sturzflug/internal/win32"
@@ -250,4 +251,54 @@ func (e *Engine) RunWAVTest(ctx context.Context, dir string, repeat int, live bo
 		fmt.Printf("%s: %d/%d wortgleich — %s\n", c.ID, passed[c.ID], repeat, status)
 	}
 	return nil
+}
+
+// handleIntentionTurn: Gedanken/Aufgaben ohne Auftrag (Block 4).
+// Aufgabe wird gemerkt (intention.json neben der Config) und kurz
+// rückgefragt; Nachdenken wird still verbraucht; Mehrdeutiges
+// bekommt eine präzise Rückfrage. Nie eine Sofortaktion.
+func (e *Engine) handleIntentionTurn(sentence string) bool {
+	low := strings.ToLower(strings.TrimSpace(sentence))
+	if strings.Contains(low, "wo waren wir stehen geblieben") ||
+		strings.Contains(low, "das war's für heute") || strings.Contains(low, "das wars für heute") {
+		fmt.Printf("[STAND] %s\n", e.intentionStore().Summary(time.Now()))
+		return true
+	}
+	a := intention.Assess(sentence)
+	switch a.Kind {
+	case intention.Task:
+		store := e.intentionStore()
+		if store.Add(a.Task, a.When, time.Now()) {
+			if err := store.Save(); err != nil {
+				fmt.Printf("[AUFGABE] Nicht speicherbar: %v\n", err)
+			}
+		}
+		fmt.Printf("[AUFGABE] %s\n", a.Question)
+		e.overlay.SetStatus(win32.StateWorking, "AUFGABE GEMERKT")
+		return true
+	case intention.Thought:
+		fmt.Println("[GEDANKE] Nachdenken erkannt — keine Aktion, keine Rückfrage.")
+		return true
+	case intention.Ambiguous:
+		fmt.Printf("[RÜCKFRAGE] %s\n", a.Question)
+		e.overlay.SetStatus(win32.StateWorking, "RÜCKFRAGE")
+		return true
+	}
+	return false
+}
+
+func (e *Engine) intentionStore() *intention.Store {
+	e.nightMu.Lock()
+	defer e.nightMu.Unlock()
+	if e.intentions != nil {
+		return e.intentions
+	}
+	path := filepath.Join(filepath.Dir(config.DefaultConfigPath()), "intention.json")
+	store, err := intention.Load(path)
+	if err != nil {
+		fmt.Printf("[AUFGABE] Store nicht lesbar (%v) — starte leer.\n", err)
+		store = &intention.Store{}
+	}
+	e.intentions = store
+	return store
 }

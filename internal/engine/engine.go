@@ -23,6 +23,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/dictation"
 	"github.com/klausarent/sturzflug/internal/goalcheck"
 	"github.com/klausarent/sturzflug/internal/grounding"
+	"github.com/klausarent/sturzflug/internal/intention"
 	"github.com/klausarent/sturzflug/internal/journal"
 	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/loopguard"
@@ -91,6 +92,7 @@ type Engine struct {
 	nightMu        sync.Mutex
 	chromeProfiles *chromeprofile.Store
 	clipShots      *clipshot.Ledger
+	intentions     *intention.Store
 
 	epoch     atomic.Uint64
 	pttSessID atomic.Uint64
@@ -694,6 +696,13 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 	// nightflows.go). Vor dem Literal-Diktat, weil „schreib dazu:“
 	// Teil des Screenshot-Auftrags ist (K-03).
 	if e.handleNightFlowTurn(ctx, turnID, sentence) {
+		e.refreshIdleHUD()
+		return
+	}
+
+	// Gedanken/Aufgaben ohne Auftrag (Block 4): merken/rückfragen,
+	// nie Sofortaktion. Imperative erkennt Assess als None.
+	if e.handleIntentionTurn(sentence) {
 		e.refreshIdleHUD()
 		return
 	}

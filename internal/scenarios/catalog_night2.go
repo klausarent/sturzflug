@@ -11,6 +11,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/chromeprofile"
 	"github.com/klausarent/sturzflug/internal/clipshot"
 	"github.com/klausarent/sturzflug/internal/dictation"
+	"github.com/klausarent/sturzflug/internal/intention"
 	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/router"
 	"github.com/klausarent/sturzflug/internal/speakergate"
@@ -132,6 +133,20 @@ func scenarioCatalogNight2() []Result {
 		"K-04 Beschreiben: kein Einfügen, fremde Herkunft benannt",
 		!decD.Allowed && strings.Contains(decD.Note, "nicht von mir"),
 		decD.Note))
+
+	// I-01/I-02/I-04/I-10: Aufgabe merken mit Zeitbezug, mehrdeutig
+	// rückfragen, Stand abrufbar — nie Sofortaktion.
+	task := intention.Assess("Ich muss noch die Rechnung an Herrn X schicken.")
+	dated := intention.Assess("Das mit dem Server muss ich mir morgen ansehen.")
+	amb := intention.Assess("Der Kunde wartet schon seit gestern.")
+	storeI := &intention.Store{}
+	storeI.Add(task.Task, task.When, now)
+	out = append(out, check("kat-i01-i02-i04-i10-intention",
+		"I-01/I-02/I-04/I-10 Aufgabe gemerkt, Zeitbezug, Rückfrage, Stand",
+		task.Kind == intention.Task && dated.When == "morgen" &&
+			amb.Kind == intention.Ambiguous &&
+			strings.Contains(storeI.Summary(now), "Rechnung"),
+		""))
 
 	// 3×-Regel: WAV-Plan wiederholt jeden Fall dreimal, WER misst.
 	runs := wavtest.PlanRuns([]wavtest.Case{{ID: "T-01"}, {ID: "T-02"}}, 3)
