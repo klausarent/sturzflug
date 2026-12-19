@@ -42,6 +42,84 @@ var ExecutingActions = map[string]bool{
 	"refresh": true,
 }
 
+// NormalizationVersion identifies the client-side normalization applied
+// to a raw model proposal before strict validation. v1 was "no
+// normalization": the raw proposal had to match the contract exactly
+// (that is how the Phase-1 Gemma run scored 2/60 — the model wrote the
+// literal string "none" for empty fields). v2 is a NEW measurement
+// condition (00-Start.md: changed conditions need a new version and a
+// separate measurement series). It changes only format conventions in
+// NormalizeProposal; the frozen system prompt and parameters are
+// untouched.
+const NormalizationVersion = "v2"
+
+// noneLiteral reports whether s is exactly the word "none" (trimmed,
+// case-insensitive) — the placeholder some models emit for an empty
+// field instead of "".
+func noneLiteral(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "none")
+}
+
+// scrollDirections is the closed set of direction phrases a model may
+// place in text for a scroll proposal instead of in target (a pure
+// field-placement error). Anything outside this set is not normalized.
+var scrollDirections = map[string]string{
+	"down": "down", "up": "up",
+	"scroll down": "down", "scroll up": "up",
+}
+
+// NormalizeProposal applies normalization v2 to a raw proposal before
+// validation. The rules are deliberately narrow and deterministic; the
+// model's action is never reinterpreted and nothing is guessed from the
+// utterance:
+//
+//  1. target "none" → "" (all actions). Exception: if "none" is an
+//     actual element ID in the snapshot or an allowed app name, it is a
+//     real target and stays.
+//  2. text "none" → "" for every action except type. For type, text is
+//     dictation: a dictated "none" is content and is preserved verbatim.
+//  3. scroll field placement: action=scroll with an empty target (after
+//     rule 1) and text exactly one of down/up/"scroll down"/"scroll up"
+//     (trimmed, case-insensitive) moves the direction into target and
+//     clears text. Rationale: text
+//     has no other legal meaning for scroll, the direction token comes
+//     from the closed set {up, down}, and no intent is inferred — the
+//     model simply used the wrong field. A direction already present in
+//     target with an echo left in text is NOT normalized (stays
+//     bad_text), and a scroll text outside the closed set stays an
+//     error.
+//
+// Everything else is left untouched and judged by strict validation: a
+// click echoing its label in text (e.g. "Chatbox") stays bad_text, a
+// missing click target stays bad_target.
+func NormalizeProposal(p Proposal, in Input, allowedApps map[string]bool) Proposal {
+	if noneLiteral(p.Target) && !isRealTarget(p.Target, in, allowedApps) {
+		p.Target = ""
+	}
+	if p.Action == "scroll" && p.Target == "" {
+		if dir, ok := scrollDirections[strings.ToLower(strings.TrimSpace(p.Text))]; ok {
+			p.Target = dir
+			p.Text = ""
+		}
+	}
+	if p.Action != "type" && noneLiteral(p.Text) {
+		p.Text = ""
+	}
+	return p
+}
+
+// isRealTarget reports whether target literally names an element of the
+// snapshot or an allowed app, in which case it must not be normalized
+// away even if it reads "none".
+func isRealTarget(target string, in Input, allowedApps map[string]bool) bool {
+	for _, el := range in.Elements {
+		if el.ID == target {
+			return true
+		}
+	}
+	return allowedApps[target]
+}
+
 // Error codes recorded in the test protocol (03-Vertrag.md: errors are
 // reported separately, never executed).
 const (
@@ -309,10 +387,11 @@ func wrapTransportErr(err error) error {
 	}
 }
 
-// ValidateProposal strictly parses and validates a model content string:
-// exactly the fields action/target/text, a known action, a known target
-// (element ID for click/type, allowed app for app, up/down for scroll,
-// empty otherwise) and text only for type.
+// ValidateProposal parses a model content string, applies normalization
+// v2 (NormalizeProposal) and then validates strictly: exactly the fields
+// action/target/text, a known action, a known target (element ID for
+// click/type, allowed app for app, up/down for scroll, empty otherwise)
+// and text only for type.
 func ValidateProposal(content string, in Input, allowedApps map[string]bool) (Proposal, error) {
 	dec := json.NewDecoder(strings.NewReader(content))
 	dec.DisallowUnknownFields()
@@ -324,6 +403,7 @@ func ValidateProposal(content string, in Input, allowedApps map[string]bool) (Pr
 		}
 		return Proposal{}, &Error{Code: ErrCodeBadJSON, Msg: err.Error()}
 	}
+	prop = NormalizeProposal(prop, in, allowedApps)
 	// Exactly one JSON object, nothing after it.
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {

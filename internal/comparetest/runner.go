@@ -52,7 +52,13 @@ func LoadCases(r io.Reader) ([]Case, error) {
 
 // Measurement is one protocol row per case (03-Vertrag.md "Vergleich").
 type Measurement struct {
-	ModelVersion string  `json:"model_version"`
+	ModelVersion string `json:"model_version"`
+	// Normalization is the client-side normalization condition the run
+	// was measured under (modelcmp.NormalizationVersion, e.g. "v2").
+	// v1 measurements predate the field and carry no value; v1 and v2
+	// rows are separate measurement series and must not be mixed.
+	Normalization string `json:"normalization,omitempty"`
+
 	CaseID       string  `json:"case_id"`
 	Split        string  `json:"split"`
 	InputKind    string  `json:"input_kind"` // always "text" in this harness
@@ -80,6 +86,9 @@ type Decider interface {
 type Options struct {
 	ModelVersion string   // recorded verbatim in every measurement
 	AllowedApps  []string // fallback app whitelist; per-case context wins
+	// Normalization records the measurement condition; empty means the
+	// client's current modelcmp.NormalizationVersion.
+	Normalization string
 }
 
 // Run executes all cases sequentially (connection reuse, no retries) and
@@ -88,15 +97,20 @@ type Options struct {
 func Run(ctx context.Context, dec Decider, cases []Case, opts Options) []Measurement {
 	guard := modelcmp.NewGuard()
 	gate := modelcmp.Gate{CompareMode: true}
+	norm := opts.Normalization
+	if norm == "" {
+		norm = modelcmp.NormalizationVersion
+	}
 	out := make([]Measurement, 0, len(cases))
 	for i, c := range cases {
 		m := Measurement{
-			ModelVersion: opts.ModelVersion,
-			CaseID:       c.ID,
-			Split:        c.Split,
-			InputKind:    "text",
-			Warm:         i > 0,
-			Class:        c.Expected.Action,
+			ModelVersion:  opts.ModelVersion,
+			Normalization: norm,
+			CaseID:        c.ID,
+			Split:         c.Split,
+			InputKind:     "text",
+			Warm:          i > 0,
+			Class:         c.Expected.Action,
 		}
 		in := c.Input
 		if in.Elements == nil {

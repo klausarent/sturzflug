@@ -15,6 +15,9 @@ Vergleichsmodus ist standardmäßig **aus**.
     Vertrag). Gesendet wird nur das `input`-Objekt
     (`utterance`, `app`, `elements`, `context`). `expected`, `split` und
     Fall-ID verlassen den Testprozess nie.
+  - Vor der Validierung läuft die dokumentierte Normalisierung v2
+    (`"none"`-Platzhalter, Scroll-Feldvertauschung; siehe Abschnitt
+    „Normalisierung v2“ unten).
   - Strikte Validierung: genau die Felder `action`/`target`/`text`,
     nur erlaubte Aktionen, `target` muss eine übergebene Element-ID
     (click/type), ein zugelassener App-Name (app) oder up/down (scroll)
@@ -63,6 +66,40 @@ Systemanweisung (`modelcmp.SystemPrompt`), Temperatur 0, `max_tokens` 160,
 Timeout 5 s, keine Wiederholungen, Testfälle Version 04 (100 Fälle).
 Änderungen an Prompt oder Parametern erfordern eine neue Messreihe und
 eine neue Version der Testfälle.
+
+## Normalisierung v2 (neue Messbedingung ab 2026-12-19)
+
+Die Phase-1-Messung (Gemma, v1 = keine Normalisierung) ergab 2/60 exakt
+bei 0 unerwünschten Aktionen: Gemma schreibt für leere Felder wörtlich
+`"none"` statt `""` (52× `bad_target`, 6× `bad_text`). Klaus hat
+entschieden, eine eng begrenzte clientseitige Normalisierung einzubauen
+und den Dev-Split neu zu messen. Das ist nach 00-Start.md eine **neue
+Messbedingung**: Messwerte tragen das Feld `normalization: "v2"` und
+werden getrennt von v1 ausgewiesen. Prompt und Parameter bleiben
+unverändert eingefroren.
+
+Regeln (`modelcmp.NormalizeProposal`, vor der strikten Validierung):
+
+1. `target` exakt `"none"` (getrimmt, case-insensitiv) → `""` — für alle
+   Aktionen. Ausnahme: Ist `"none"` eine echte Element-ID im Snapshot
+   oder ein zugelassener App-Name, bleibt es als reales Ziel stehen.
+2. `text` exakt `"none"` → `""` — für alle Aktionen **außer** `type`.
+   Bei `type` ist der Text Diktat: Ein diktiertes „none“ ist Inhalt und
+   bleibt wortgetreu erhalten.
+3. **Scroll-Feldvertauschung**: `action=scroll` mit leerem Ziel (nach
+   Regel 1) und `text` exakt `down`/`up`/`scroll down`/`scroll up`
+   (getrimmt, case-insensitiv) → Richtung wandert ins `target`, `text`
+   wird geleert. Begründung: Für `scroll` hat `text` keine andere legale
+   Bedeutung, die Richtung stammt aus der geschlossenen Menge
+   {up, down}, und es wird nichts aus der Äußerung geraten — das Modell
+   hat nur das falsche Feld benutzt. Steht die Richtung bereits im
+   `target` und zusätzlich als Echo im `text`, wird **nicht**
+   normalisiert (bleibt `bad_text`); freier Text bleibt Fehler.
+
+Bewusst **nicht** normalisiert wird alles Weitere: keine
+Aktions-Umdeutung, kein Raten. Ein `click`, der sein Label im `text`
+wiederholt (z. B. `"Chatbox"`), bleibt `bad_text`; ein fehlendes
+Klick-Ziel bleibt `bad_target`.
 
 ## Startbefehle
 
