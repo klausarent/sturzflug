@@ -31,6 +31,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/namefix"
 	"github.com/klausarent/sturzflug/internal/planner"
 	"github.com/klausarent/sturzflug/internal/privacy"
+	"github.com/klausarent/sturzflug/internal/purchasegate"
 	"github.com/klausarent/sturzflug/internal/router"
 	"github.com/klausarent/sturzflug/internal/speakergate"
 	"github.com/klausarent/sturzflug/internal/stt"
@@ -43,6 +44,13 @@ type pendingConfirm struct {
 	utterance string
 	hwnd      uintptr
 	expiresAt time.Time
+	// speakerCritical: die Bestätigung wurde verlangt, weil die
+	// Stimme der auslösenden Äußerung nicht sicher Klaus war
+	// (Enrollment aktiv, Zone != Pass). Dann darf das folgende
+	// Sprach-„ja“ nur zählen, wenn SEINE Äußerung sicher Klaus ist
+	// (Zone Pass) — sonst braucht es eine physische Bestätigung
+	// (Codex P0, 2026-12-19).
+	speakerCritical bool
 }
 
 var (
@@ -74,13 +82,21 @@ type Engine struct {
 	cmpGate   modelcmp.Gate
 
 	// Local voice path (M1): pause state always present; chain only
-	// when cfg.UseLocalVoicePath(). lastGate carries the speaker-gate
-	// assessment of the most recent local utterance into the
-	// decision lane as metadata.
-	pause    *voicepath.PauseState
-	chain    *voicepath.Chain
-	gateMu   sync.Mutex
-	lastGate speakergate.Assessment
+	// when cfg.UseLocalVoicePath(). turnGates carries the speaker-gate
+	// assessment PER UTTERANCE (keyed by turn ID) into the decision
+	// lane — a global "last gate" could attribute one speaker's
+	// assessment to another utterance (Codex P0, 2026-12-19).
+	pause *voicepath.PauseState
+	chain *voicepath.Chain
+
+	gateMu    sync.Mutex
+	turnGates map[uint64]speakergate.Assessment
+
+	// Klassischer Pfad: Audio-Lebenszyklus für die Pause (Gerät wird
+	// wirklich geschlossen) und der Modus vor der Pause.
+	audioStarted  atomic.Bool
+	classicStream bool
+	classicMuted  atomic.Bool
 
 	// Diktat-Modus (dictation.Session): solange aktiv, geht jede
 	// Äußerung in die Sitzung statt in die Befehls-Lane.
@@ -247,7 +263,6 @@ func (e *Engine) transcribeWAV(ctx context.Context, wav []byte) (voicepath.Outco
 	if e.chain != nil {
 		out, err := e.chain.Process(ctx, wav)
 		if err == nil {
-			e.setLastGate(out.Gate)
 			if len(out.Changes) > 0 {
 				fmt.Printf("[NAMEN] %q → %q (Original bleibt im Log)\n", out.OriginalText, out.Text)
 			}
@@ -269,42 +284,103 @@ func (e *Engine) transcribeWAV(ctx context.Context, wav []byte) (voicepath.Outco
 	}, nil
 }
 
-func (e *Engine) setLastGate(a speakergate.Assessment) {
+// setTurnGate binds a gate assessment to exactly one utterance
+// (turn). Callers that transcribe (PTT, wake, WAV test) register the
+// outcome of THEIR utterance; the decision lane reads only that.
+func (e *Engine) setTurnGate(turnID uint64, a speakergate.Assessment) {
 	e.gateMu.Lock()
-	e.lastGate = a
+	if e.turnGates == nil {
+		e.turnGates = map[uint64]speakergate.Assessment{}
+	}
+	e.turnGates[turnID] = a
 	e.gateMu.Unlock()
 }
 
-// speakerNeedsConfirm applies the gate policy for one decision: a
-// risky action whose utterance was not surely the user's needs
-// confirmation. Without enrollment this never adds friction.
-func (e *Engine) speakerNeedsConfirm(dec router.Decision) bool {
+// gateForTurn returns the assessment bound to this turn, if any.
+// No entry = this utterance never went through the gate (classic
+// cloud path, stream events) → zero assessment, no gate friction.
+func (e *Engine) gateForTurn(turnID uint64) speakergate.Assessment {
 	e.gateMu.Lock()
-	a := e.lastGate
+	a := e.turnGates[turnID]
 	e.gateMu.Unlock()
+	return a
+}
+
+func (e *Engine) clearTurnGate(turnID uint64) {
+	e.gateMu.Lock()
+	delete(e.turnGates, turnID)
+	e.gateMu.Unlock()
+}
+
+// speakerNeedsConfirm applies the gate policy for one decision of
+// one specific utterance: a risky action whose utterance was not
+// surely the user's needs confirmation. Without enrollment this
+// never adds friction.
+func (e *Engine) speakerNeedsConfirm(dec router.Decision, gate speakergate.Assessment) bool {
 	risky := dec.Destructive || decision.RiskyLabel(dec.VisualTarget)
-	return speakergate.NeedsConfirmation(a, risky)
+	return speakergate.NeedsConfirmation(gate, risky)
 }
 
-// activatePause switches the microphone path off ("Luno Pause").
-// Reactivation is physical only (hotkey/tray) — see voicepath.
+// purchaseBlocked is the purchase gate at the last common execution
+// point of the classic path (applyClick): add-to-cart passes,
+// checkout clicks never execute without the confirmation flow.
+// The classic path has no cart/order context here, so Judge treats
+// an unreadable amount as confirmation-required (fail-safe).
+func (e *Engine) purchaseBlocked(label string) (bool, string) {
+	v := purchasegate.Judge(label, "", e.cfg.PurchaseThresholdEUR)
+	if v.Allowed {
+		return false, ""
+	}
+	return true, v.Reason
+}
+
+// activatePause switches the microphone path off ("Luno Pause") and
+// seals it (Codex P0): the capture device is really closed, buffers
+// are discarded, the running turn and any pending confirmation are
+// cancelled. Reactivation is physical only (hotkey/tray).
 func (e *Engine) activatePause(byVoice bool) {
 	if e.pause == nil {
 		e.pause = &voicepath.PauseState{}
 	}
-	e.pause.Pause(byVoice)
+	mode := "wake"
+	switch {
+	case !e.cfg.WakeMode:
+		mode = "ptt"
+	case e.classicStream:
+		mode = "stream"
+	case e.classicMuted.Load():
+		mode = "muted"
+	}
+	e.pause.PauseWithMode(byVoice, mode)
 	e.cancelActiveTurn()
-	e.audio.SetWakeVAD(false)
-	e.audio.SetStreamEnabled(false)
-	fmt.Println("[PAUSE] Mikrofonzugriff aus. Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+	e.clearPendingConfirm()
+	if e.audioStarted.Load() {
+		e.audio.DiscardBuffers()
+		e.audio.Stop()
+	}
+	fmt.Println("[PAUSE] Mikrofonzugriff aus (Aufnahmegerät geschlossen). Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
 	e.overlay.SetStatus(win32.StatePrivacyPaused, "PAUSE")
 }
 
-// resumeFromPause reactivates the microphone path (hotkey/tray only).
+// resumeFromPause reactivates the microphone path (hotkey/tray only)
+// and restores the mode that was active before the pause.
 func (e *Engine) resumeFromPause() {
-	e.pause.Resume()
-	e.audio.SetWakeVAD(e.cfg.WakeMode)
-	fmt.Println("[PAUSE] Mikrofon wieder aktiv.")
+	prev := e.pause.Resume()
+	if e.audioStarted.Load() {
+		if err := e.audio.Start(); err != nil {
+			fmt.Printf("[PAUSE] Mikrofon-Neustart fehlgeschlagen: %v\n", err)
+			e.overlay.SetStatus(win32.StateError, "MIKRO FEHLER")
+			return
+		}
+		switch prev {
+		case "stream":
+			e.audio.SetStreamEnabled(true)
+		case "wake":
+			e.audio.SetWakeVAD(true)
+		default: // "ptt" / "muted": Aufnahme läuft, aber weder VAD noch Stream
+		}
+	}
+	fmt.Printf("[PAUSE] Mikrofon wieder aktiv (Modus: %s).\n", prev)
 	e.refreshIdleHUD()
 }
 
@@ -315,6 +391,13 @@ func plannerOllamaModel(cfg config.Config) string { _, m := cfg.PlannerOllama();
 
 // Run starts audio, hooks, Gemini Live (or Cloudflare fallback), background frame cache, and Luno avatar overlay until ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
+	// Der EINE wirksame Eingabepfad wird vor jeder Aufnahme bestimmt
+	// (Codex P0): lokale Auswahl + Gemini Live ist ein Konflikt und
+	// wird abgelehnt, statt still in die Cloud auszuweichen.
+	route, routeErr := e.cfg.AudioRoute()
+	if routeErr != nil {
+		return routeErr
+	}
 	if e.cfg.CompareMode {
 		// Comparison mode never starts Gemini Live and never executes:
 		// utterances are answered by the contract adapter and logged.
@@ -326,8 +409,11 @@ func (e *Engine) Run(ctx context.Context) error {
 		fmt.Printf("##  Modell:  %-46s ##\n", e.cfg.CompareModel)
 		fmt.Println("############################################################")
 		e.overlay.SetStatus(win32.StateDryRun, "VERGLEICH – KEINE EINGABEN")
-	} else if e.cfg.UseGeminiLive() {
+	} else if route == config.RouteGeminiLive {
 		return e.runGeminiLive(ctx)
+	}
+	if route == config.RouteLocal {
+		fmt.Println("[START] Eingabepfad: LOKAL (Sprecher-Gate → Transcribe 2 → Namenskorrektur) — kein Cloud-Audio, kein Cloud-Fallback.")
 	}
 	win32.EnablePerMonitorDPIV2()
 	defer e.capturer.Close()
@@ -335,6 +421,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	if err := e.audio.Start(); err != nil {
 		return fmt.Errorf("Mikrofon-Start fehlgeschlagen: %w", err)
 	}
+	e.audioStarted.Store(true)
 	defer e.audio.Stop()
 
 	// Continuous HWND-bound screen frame cache so grounding has ~0 ms capture delay.
@@ -349,7 +436,11 @@ func (e *Engine) Run(ctx context.Context) error {
 		}()
 	}
 
-	useRealtimeStream := e.cfg.WakeMode && e.cfg.STTProvider == "cf-nova3" && e.cfg.HasCloudflare()
+	// Verbindlich über die Config: bei lokaler Auswahl ist der
+	// Cloud-Echtzeit-Stream immer aus (Transkripte würden sonst an
+	// der lokalen Kette vorbei direkt aus der Cloud kommen).
+	useRealtimeStream := e.cfg.ClassicRealtimeStream()
+	e.classicStream = useRealtimeStream
 	var streamEvents <-chan stt.StreamEvent
 	if useRealtimeStream {
 		e.audio.SetWakeVAD(false)
@@ -381,6 +472,8 @@ func (e *Engine) Run(ctx context.Context) error {
 	fmt.Printf("  Mikrofon:  %d Hz, %d Kanal/Kanäle\n", e.audio.SampleRate(), e.audio.Channels())
 	if useRealtimeStream {
 		fmt.Println("  Modus:     Live-WebSocket-Stream (sammelt Segmente sauber, bereitet lokal vor, führt seriell aus)")
+	} else if route == config.RouteLocal {
+		fmt.Printf("  Modus:     Startwort \"%s\" via lokale STT (Transcribe 2, %s)\n", wakeLabel, e.cfg.LocalSTTModel)
 	} else if e.cfg.WakeMode {
 		fmt.Printf("  Modus:     Startwort \"%s\" via %s\n", wakeLabel, e.cfg.STTProvider)
 	} else {
@@ -413,7 +506,14 @@ func (e *Engine) Run(ctx context.Context) error {
 		case ev := <-e.hooks.Events():
 			switch ev {
 			case win32.EventToggleMute:
+				if e.pause.Paused() {
+					// Codex P0: Die Stummtaste darf eine aktive Pause
+					// weder verändern noch aufheben.
+					fmt.Println("[PAUSE] Stumm-Taste ignoriert — Pause bleibt aktiv, Mikrofon bleibt aus.")
+					continue
+				}
 				classicMuted = !classicMuted
+				e.classicMuted.Store(classicMuted)
 				if classicMuted {
 					e.audio.SetWakeVAD(false)
 					e.audio.SetStreamEnabled(false)
@@ -644,6 +744,9 @@ func (e *Engine) handleStreamEvent(ctx context.Context, ev stt.StreamEvent) {
 	e.closeWakeWindow()
 
 	turnID, turnCtx := e.beginTurn(ctx)
+	if ev.GateSet {
+		e.setTurnGate(turnID, ev.Gate)
+	}
 	tStart := ev.ReceivedAt
 	if tStart.IsZero() {
 		tStart = time.Now()
@@ -663,6 +766,7 @@ func (e *Engine) executeUtteranceTurn(ctx context.Context, turnID uint64, senten
 	if e.isStale(turnID) || ctx.Err() != nil {
 		return
 	}
+	defer e.clearTurnGate(turnID)
 
 	// "Luno Pause": microphone access off. Checked before everything
 	// else; while paused no utterance reaches this point at all, and
@@ -1100,12 +1204,16 @@ func (e *Engine) handleWakeUtterance(ctx context.Context, utt win32.Utterance) {
 	}
 	fmt.Printf("[LUNO GEHÖRT] %q (%.0f ms via %s | %.2fs Audio)\n", text, sttRes.LatencyMs, sttRes.Provider, utt.DurSec)
 	// Pass the long-lived parent ctx so handleStreamEvent's beginTurn creates a fresh non-cancelled turn!
+	// Die Gate-Bewertung reist mit dem Event, damit sie genau dieser
+	// Äußerung zugeordnet wird (kein globales „letztes Gate“).
 	e.handleStreamEvent(ctx, stt.StreamEvent{
 		Transcript:  text,
 		IsFinal:     true,
 		SpeechFinal: true,
 		Confidence:  0.95,
 		ReceivedAt:  t0,
+		Gate:        out.Gate,
+		GateSet:     e.chain != nil,
 	})
 }
 
@@ -1137,6 +1245,8 @@ func (e *Engine) handlePTTUtterance(ctx context.Context, turnID uint64, sessionI
 		time.AfterFunc(1200*time.Millisecond, e.refreshIdleHUD)
 		return
 	}
+	// Gate-Bewertung an genau diesen Turn binden (Codex P0).
+	e.setTurnGate(turnID, out.Gate)
 	if out.Dropped {
 		fmt.Println("[GATE] Äußerung verworfen: sicher fremde Stimme.")
 		e.refreshIdleHUD()
@@ -1178,6 +1288,21 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 			fmt.Println("[SICHERHEIT] Vordergrundfenster hat sich geändert — Bestätigung verworfen.")
 			return nil
 		}
+		// Sprecher-Bindung (Codex P0): Wurde die Bestätigung verlangt,
+		// weil die auslösende Stimme unsicher war, zählt ein Sprach-„ja“
+		// nur von einer sicher erkannten Stimme (Zone Pass). Ein
+		// unsicheres „ja“ derselben fremden/unsicheren Stimme darf die
+		// Aktion nicht freigeben — dann bleibt nur die physische
+		// Bestätigung; die Anfrage bleibt bis zum Ablauf bestehen.
+		if pend.speakerCritical {
+			g := e.gateForTurn(ep)
+			if !g.Enrolled || g.Zone != speakergate.ZonePass {
+				e.restorePendingConfirm(pend)
+				fmt.Println("[SICHERHEIT] Bestätigung abgelehnt: Die ursprüngliche Stimme war unsicher — ein unsicheres „ja“ reicht nicht. Physische Bestätigung nötig (oder Befehl mit sicher erkannter Stimme wiederholen).")
+				e.overlay.SetStatus(win32.StateError, "BESTÄTIGUNG ABGELEHNT")
+				return nil
+			}
+		}
 		pend.decision.Confirmed = true
 		return e.executeDecision(ctx, ep, pend.utterance, pend.decision, tStart)
 	}
@@ -1192,13 +1317,18 @@ func (e *Engine) executeDecision(ctx context.Context, ep uint64, utterance strin
 	// Sprecher-Gate wirkt als Metadatum: riskant + Stimme unsicher
 	// (Zone „mark“) braucht ebenfalls eine Bestätigung.
 	sig := decision.FromDecision(dec)
-	if e.speakerNeedsConfirm(dec) {
+	speakerCrit := e.speakerNeedsConfirm(dec, e.gateForTurn(ep))
+	if speakerCrit {
 		sig.SpeakerUncertain = true
 	}
 	if j := decision.Judge(sig); j.Verdict == decision.Confirm && !e.dryRun.Load() {
 		fg, _ := win32.ForegroundSnapshot()
-		e.setPendingConfirm(dec, utterance, fg.HWND)
-		fmt.Printf("[BESTÄTIGUNG] Kritische Aktion (%s) — sag innerhalb von 5 s \"ja\" zum Ausführen.\n", dec.Reason)
+		e.setPendingConfirm(dec, utterance, fg.HWND, speakerCrit)
+		if speakerCrit {
+			fmt.Printf("[BESTÄTIGUNG] Kritische Aktion (%s) — Stimme unsicher: „ja“ zählt nur mit sicher erkannter Stimme, sonst physisch bestätigen (5 s).\n", dec.Reason)
+		} else {
+			fmt.Printf("[BESTÄTIGUNG] Kritische Aktion (%s) — sag innerhalb von 5 s \"ja\" zum Ausführen.\n", dec.Reason)
+		}
 		e.overlay.SetStatus(win32.StateWorking, "BESTAETIGEN")
 		return nil
 	}
@@ -1575,6 +1705,15 @@ func (e *Engine) groundAndClick(ctx context.Context, ep uint64, target, button s
 func (e *Engine) applyClick(ctx context.Context, ep uint64, expectedHWND uintptr, res grounding.GroundResult, button string, frame *win32.ScreenFrame, originX, originY int, tStart time.Time) error {
 	if e.isStale(ep) || ctx.Err() != nil {
 		return fmt.Errorf("Klick abgebrochen")
+	}
+	// Kauf-Gate am letzten Ausführungspunkt des klassischen Pfads
+	// (Codex P0): Checkout-Klicks laufen hier nie ohne den
+	// Bestätigungsfluss durch — egal, welche Stufe das Ziel fand.
+	if !e.dryRun.Load() {
+		if blocked, reason := e.purchaseBlocked(res.TargetHint); blocked {
+			fmt.Printf("[KAUF-GATE] Klick auf %q blockiert: %s\n", res.TargetHint, reason)
+			return fmt.Errorf("Kauf-Gate: %s", reason)
+		}
 	}
 	// Verify foreground window did not switch while Clef-2 was in flight.
 	if expectedHWND != 0 {
@@ -2418,14 +2557,29 @@ func (e *Engine) recentTurnsPrompt() string {
 	return strings.Join(e.recentTurns, "\n")
 }
 
-func (e *Engine) setPendingConfirm(dec router.Decision, utterance string, hwnd uintptr) {
+func (e *Engine) setPendingConfirm(dec router.Decision, utterance string, hwnd uintptr, speakerCritical bool) {
 	e.confirmMu.Lock()
 	defer e.confirmMu.Unlock()
 	e.pending = &pendingConfirm{
-		decision:  dec,
-		utterance: utterance,
-		hwnd:      hwnd,
-		expiresAt: time.Now().Add(5 * time.Second),
+		decision:        dec,
+		utterance:       utterance,
+		hwnd:            hwnd,
+		expiresAt:       time.Now().Add(5 * time.Second),
+		speakerCritical: speakerCritical,
+	}
+}
+
+// restorePendingConfirm legt eine entnommene Bestätigung unverändert
+// zurück (z. B. nach abgelehntem unsicherem „ja“) — Ablaufzeit und
+// Sprecher-Bindung bleiben die ursprünglichen.
+func (e *Engine) restorePendingConfirm(p *pendingConfirm) {
+	if p == nil {
+		return
+	}
+	e.confirmMu.Lock()
+	defer e.confirmMu.Unlock()
+	if e.pending == nil {
+		e.pending = p
 	}
 }
 

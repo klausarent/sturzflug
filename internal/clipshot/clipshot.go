@@ -20,10 +20,10 @@
 package clipshot
 
 import (
-	"sync"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"time"
 )
 

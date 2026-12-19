@@ -40,6 +40,13 @@ import (
 // true = verbraucht (auch bei Rückfrage — dann wurde bewusst nichts
 // ausgeführt und der Router darf nicht doch noch etwas tun).
 func (e *Engine) handleNightFlowTurn(ctx context.Context, turnID uint64, sentence string) bool {
+	// Standardmäßig AUS (Codex P0, 2026-12-19): Clipboard (CF_DIB)
+	// und Chrome-Profil-Wechsel haben noch keinen Runtime-Nachweis
+	// auf Klaus' Maschinen; erst nach Verifikation mit Klaus
+	// (3×-Regel) per night_flows_enabled freischalten.
+	if !e.cfg.NightFlowsEnabled {
+		return false
+	}
 	if req, ok := chromeprofile.ParseRequest(sentence); ok {
 		return e.handleChromeProfileTurn(req)
 	}
@@ -236,6 +243,7 @@ func (e *Engine) RunWAVTest(ctx context.Context, dir string, repeat int, live bo
 			cmd = w.Command
 		}
 		turnID, turnCtx := e.beginTurn(ctx)
+		e.setTurnGate(turnID, out.Gate)
 		e.executeUtteranceTurn(turnCtx, turnID, cmd, time.Now())
 	}
 	fmt.Println("\n=== WAV-Test Zusammenfassung (Transkript wortgleich = bestanden je Lauf) ===")

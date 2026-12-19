@@ -51,6 +51,12 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 
 	var muted atomic.Bool
 	var pttStreaming atomic.Bool
+	// Pause-Versiegelung (Codex P0): pausedFlag sperrt Aufnahme UND
+	// Versand absolut; prevMuted stellt beim Resume den vorherigen
+	// Stumm-Zustand wieder her. Die Closures enter/exitLivePause
+	// stehen weiter unten bei cancelActiveTool.
+	var pausedFlag atomic.Bool
+	var prevMuted atomic.Bool
 	muted.Store(!e.cfg.WakeMode) // --ptt starts muted (F9-only), normal mode starts live hands-free
 
 	updateLiveHUD := func() {
@@ -99,6 +105,12 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 			case chunk, ok := <-pcmCh:
 				if !ok {
 					return
+				}
+				// Pause sperrt den Versand absolut — auch bei
+				// gehaltenem PTT (vorher: "!muted || pttStreaming"
+				// ließ Audio trotz PAUSE durch, Codex P0).
+				if pausedFlag.Load() {
+					continue
 				}
 				if !muted.Load() || pttStreaming.Load() {
 					_ = liveClient.SendAudioPCM(ctx, chunk)
@@ -156,6 +168,41 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 		ok := cancelledIDs[id]
 		toolMu.Unlock()
 		return ok
+	}
+
+	// enterLivePause/exitLivePause: die einzigen Wege in die Pause
+	// hinein und wieder heraus (Deklarationen der Flags oben bei
+	// muted/pttStreaming). Hinein geht es per Sprache oder physisch,
+	// heraus ausschließlich physisch (EventTogglePause).
+	enterLivePause := func(byVoice bool) {
+		if e.pause == nil {
+			e.pause = &voicepath.PauseState{}
+		}
+		if pausedFlag.Load() {
+			return
+		}
+		prevMuted.Store(muted.Load())
+		mode := "ptt"
+		if e.cfg.WakeMode {
+			mode = "handsfree"
+		}
+		e.pause.PauseWithMode(byVoice, mode)
+		pausedFlag.Store(true)
+		pttStreaming.Store(false)
+		muted.Store(true)
+		e.audio.DiscardBuffers()
+		e.clearPendingConfirm()
+		cancelActiveTool(nil)
+		_ = liveClient.SendAudioStreamEnd(ctx)
+		fmt.Println("[PAUSE] Mikrofonzugriff aus (Aufnahme und Versand gesperrt, Puffer verworfen). Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+	}
+	exitLivePause := func() {
+		if e.pause != nil {
+			e.pause.Resume()
+		}
+		pausedFlag.Store(false)
+		muted.Store(prevMuted.Load())
+		fmt.Printf("[PAUSE] Mikrofon wieder aktiv (Stumm-Zustand wie vor der Pause: %v).\n", prevMuted.Load())
 	}
 
 	for {
@@ -224,18 +271,26 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 				// Modell daraus eine Aktion macht. Reaktivierung
 				// nur physisch (Hotkey/Tray).
 				if inText != "" && voicepath.IsPauseCommand(inText, e.cfg.WakeWord) {
-					if e.pause == nil {
-						e.pause = &voicepath.PauseState{}
-					}
-					e.pause.Pause(true)
-					muted.Store(true)
-					cancelActiveTool(nil)
-					_ = liveClient.SendAudioStreamEnd(ctx)
-					fmt.Println("[PAUSE] Mikrofonzugriff aus. Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+					enterLivePause(true)
 				}
 				updateLiveHUD()
 
 			case live.EventToolCall:
+				if pausedFlag.Load() {
+					// Während PAUSE wird nichts ausgeführt — auch
+					// keine Tool-Calls, die das Modell noch aus der
+					// Zeit vor der Pause schickt (Codex P0).
+					fmt.Printf("[PAUSE] %d Tool-Call(s) während Pause verworfen (keine Ausführung).\n", len(ev.Calls))
+					res := make([]live.ToolResult, 0, len(ev.Calls))
+					for _, fc := range ev.Calls {
+						res = append(res, live.ToolResult{ID: fc.ID, Name: fc.Name,
+							Output: map[string]any{"ok": false, "verdict": "cancelled", "error": "Luno ist pausiert — nicht ausgeführt"}})
+					}
+					if len(res) > 0 {
+						_ = liveClient.SendToolResponses(ctx, res)
+					}
+					break
+				}
 				stateMu.Lock()
 				if curIn := strings.TrimSpace(lastInputLine.String()); curIn != "" {
 					lastUtterance = curIn
@@ -307,6 +362,12 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 		case hev := <-e.hooks.Events():
 			switch hev {
 			case win32.EventToggleMute:
+				if pausedFlag.Load() {
+					// Codex P0: Die Stummtaste darf eine aktive Pause
+					// weder verändern noch aufheben.
+					fmt.Println("[PAUSE] Stumm-Taste ignoriert — Pause bleibt aktiv, Mikrofon bleibt aus.")
+					break
+				}
 				next := !muted.Load()
 				muted.Store(next)
 				if next {
@@ -318,19 +379,10 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 				updateLiveHUD()
 
 			case win32.EventTogglePause:
-				if e.pause == nil {
-					e.pause = &voicepath.PauseState{}
-				}
-				if e.pause.Paused() {
-					e.pause.Resume()
-					muted.Store(!e.cfg.WakeMode)
-					fmt.Println("[PAUSE] Mikrofon wieder aktiv.")
+				if pausedFlag.Load() {
+					exitLivePause()
 				} else {
-					e.pause.Pause(false)
-					muted.Store(true)
-					cancelActiveTool(nil)
-					_ = liveClient.SendAudioStreamEnd(ctx)
-					fmt.Println("[PAUSE] Mikrofonzugriff aus. Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+					enterLivePause(false)
 				}
 				updateLiveHUD()
 

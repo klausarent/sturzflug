@@ -202,6 +202,32 @@ func (a *AudioRecorder) Utterances() <-chan Utterance {
 	return a.utterances
 }
 
+// DiscardBuffers verwirft alle gepufferten Audiodaten (Pre-Roll,
+// laufende Aufnahme, VAD- und Stream-Akkumulator). „Luno Pause“
+// nutzt das, damit nach dem Schließen des Geräts kein Alt-Audio
+// mehr versendet oder ausgewertet werden kann.
+func (a *AudioRecorder) DiscardBuffers() {
+	a.mu.Lock()
+	a.preRoll = a.preRoll[:0]
+	a.captured = nil
+	a.recording = false
+	a.vadBuf = nil
+	a.vadActive = false
+	a.vadSpeechRun = 0
+	a.vadTotalSpeech = 0
+	a.vadSilenceRun = 0
+	a.streamAccum = a.streamAccum[:0]
+	a.mu.Unlock()
+	// Bereits übergebene Stream-Chunks aus der Warteschlange ziehen.
+	for {
+		select {
+		case <-a.streamPCM:
+		default:
+			return
+		}
+	}
+}
+
 // Start opens the microphone with format fallback (16k Mono -> 48k Stereo -> 44.1k Stereo)
 // and begins background capture into the pre-roll ring.
 func (a *AudioRecorder) Start() error {

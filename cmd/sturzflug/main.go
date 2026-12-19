@@ -182,10 +182,19 @@ func runAssistant(args []string) error {
 		fmt.Println("Hinweis: --live gemini gewählt, aber GEMINI_API_KEY fehlt.")
 		return fmt.Errorf("GEMINI_API_KEY fehlt")
 	}
-	if !cfg.UseGeminiLive() && !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {
+	// Bei lokaler STT-Auswahl darf die Startprüfung nicht an
+	// Cloud-Zugangsdaten scheitern — der lokale Pfad braucht keine
+	// (Codex P0: die CLI konnte trotz voice_stt_provider=local an
+	// einem cf-Provider ohne Cloudflare-Zugang sterben).
+	if !cfg.UseLocalVoicePath() && !cfg.UseGeminiLive() && !cfg.HasCloudflare() && strings.HasPrefix(cfg.STTProvider, "cf-") {
 		fmt.Println("Hinweis: Noch kein Cloudflare Workers AI Token konfiguriert.")
 		fmt.Println("Führe einmal 'sturzflug setup' aus oder setze STURZFLUG_CF_ACCOUNT_ID + STURZFLUG_CF_TOKEN (oder GEMINI_API_KEY).")
 		return fmt.Errorf("Cloudflare-Zugangsdaten fehlen")
+	}
+	// Widersprüchliche Audio-Auswahl (lokal + Gemini Live) früh und
+	// klar ablehnen statt still einen anderen Pfad zu nehmen.
+	if _, err := cfg.AudioRoute(); err != nil {
+		return err
 	}
 
 	return eng.Run(ctx)
