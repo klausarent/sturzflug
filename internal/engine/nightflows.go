@@ -22,12 +22,16 @@ package engine
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/klausarent/sturzflug/internal/chromeprofile"
 	"github.com/klausarent/sturzflug/internal/clipshot"
 	"github.com/klausarent/sturzflug/internal/config"
+	"github.com/klausarent/sturzflug/internal/router"
+	"github.com/klausarent/sturzflug/internal/wavtest"
 	"github.com/klausarent/sturzflug/internal/win32"
 )
 
@@ -161,4 +165,89 @@ func (e *Engine) handleClipshotTurn(ctx context.Context, turnID uint64, req clip
 	fmt.Printf("[SCREENSHOT] Bild bei %s eingefügt, nicht gesendet. (%s)\n", req.Target, decision.Note)
 	e.journal.Record("Screenshot eingefügt bei "+req.Target, false)
 	return true
+}
+
+// RunWAVTest speist vorbereitete WAV-Dateien statt Mikrofon in die
+// echte Kette ein (Testkatalog, 3×-Regel): Sprecher-Gate, STT und
+// Decision-Lane laufen wie im PTT-Pfad, nur die Audio-Quelle ist
+// die Datei. Kein Mikrofon wird gestartet, kein Ton ausgegeben.
+// Standard ist Dry-Run (Katalog-Regel: Testmodus zuerst, keine
+// gefährliche Ausführung); live=true führt wirklich aus und ist
+// eine ausdrückliche Entscheidung am Rechner.
+func (e *Engine) RunWAVTest(ctx context.Context, dir string, repeat int, live bool) error {
+	win32.EnablePerMonitorDPIV2()
+	defer e.capturer.Close()
+	cases, err := wavtest.LoadCases(dir)
+	if err != nil {
+		return err
+	}
+	if !live {
+		e.dryRun.Store(true)
+	}
+	mode := "DRY-RUN (keine Ausführung)"
+	if live {
+		mode = "LIVE (führt wirklich aus)"
+	}
+	runs := wavtest.PlanRuns(cases, repeat)
+	fmt.Printf("=== WAV-TESTMODUS %s ===\nOrdner: %s | Fälle: %d | Läufe: %d (je Fall %d×)\n\n",
+		mode, dir, len(cases), len(runs), repeat)
+
+	passed := map[string]int{}
+	for _, run := range runs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		data, err := os.ReadFile(run.Case.WAVPath)
+		if err != nil {
+			fmt.Printf("[%s %d/%d] Datei nicht lesbar: %v\n", run.Case.ID, run.Index, run.Total, err)
+			continue
+		}
+		audio, err := wavtest.DecodeWAV(data)
+		if err != nil {
+			fmt.Printf("[%s %d/%d] WAV ungültig: %v\n", run.Case.ID, run.Index, run.Total, err)
+			continue
+		}
+		wav := wavtest.EncodeWAV16kMono(audio.Samples)
+		sttCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		out, err := e.transcribeWAV(sttCtx, wav)
+		cancel()
+		if err != nil {
+			fmt.Printf("[%s %d/%d] STT-Fehler: %v\n", run.Case.ID, run.Index, run.Total, err)
+			continue
+		}
+		if out.Dropped {
+			fmt.Printf("[%s %d/%d] Vom Sprecher-Gate verworfen (fremde Stimme).\n", run.Case.ID, run.Index, run.Total)
+			continue
+		}
+		text := strings.TrimSpace(out.Text)
+		werNote := ""
+		if run.Case.Expected != "" {
+			wer := wavtest.WordErrorRate(run.Case.Expected, text)
+			werNote = fmt.Sprintf(" | WER %.0f%%", wer*100)
+			if wer == 0 {
+				passed[run.Case.ID]++
+			}
+		}
+		fmt.Printf("[%s %d/%d] %.1fs Audio -> %q%s\n", run.Case.ID, run.Index, run.Total, audio.DurSec, text, werNote)
+		// Wie PTT: Startwort darf enthalten sein, ist aber nicht nötig.
+		cmd := text
+		if w := router.ExtractWakeCommand(text, e.cfg.WakeWord); w.Triggered && w.Command != "" {
+			cmd = w.Command
+		}
+		turnID, turnCtx := e.beginTurn(ctx)
+		e.executeUtteranceTurn(turnCtx, turnID, cmd, time.Now())
+	}
+	fmt.Println("\n=== WAV-Test Zusammenfassung (Transkript wortgleich = bestanden je Lauf) ===")
+	for _, c := range cases {
+		if c.Expected == "" {
+			fmt.Printf("%s: kein Soll-Transkript (.txt fehlt) — nur Ausführung protokolliert\n", c.ID)
+			continue
+		}
+		status := "offen"
+		if passed[c.ID] >= repeat {
+			status = "bestanden (3×-Regel erfüllt, Klonstimme — vor scharf noch Klaus am Mikrofon)"
+		}
+		fmt.Printf("%s: %d/%d wortgleich — %s\n", c.ID, passed[c.ID], repeat, status)
+	}
+	return nil
 }
