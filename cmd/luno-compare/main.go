@@ -42,6 +42,7 @@ func main() {
 	timeout := baseURL.Duration("timeout", 5*time.Second, "Timeout je Anfrage (keine Wiederholungen)")
 	appsFlag := baseURL.String("apps", "Chrome,Excel,Outlook", "Zugelassene Apps (Fallback, falls ein Fall keine eigenen nennt)")
 	token := baseURL.String("token", "", "Optionales Bearer-Token (wird nie ausgegeben)")
+	norm := baseURL.String("normalization", modelcmp.NormalizationVersion, "Normalisierungs-Version der Messreihe (Messbedingung, wird in jede Messung geschrieben)")
 
 	var casesPath, outPath, utterance, app, elementsJSON string
 	switch cmd {
@@ -118,7 +119,8 @@ func main() {
 		}
 		// Per-case whitelists: the client validates with the case override
 		// set by the runner, so construct it with the fallback list.
-		ms := comparetest.Run(ctx, client, cases, comparetest.Options{ModelVersion: *model, AllowedApps: apps})
+		fmt.Println("Normalisierung:", *norm)
+		ms := comparetest.Run(ctx, client, cases, comparetest.Options{ModelVersion: *model, AllowedApps: apps, Normalization: *norm})
 		if outPath != "" {
 			if err := writeMeasurements(outPath, ms); err != nil {
 				fmt.Fprintln(os.Stderr, err)

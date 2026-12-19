@@ -201,6 +201,89 @@ func TestValidateProposalStrict(t *testing.T) {
 	}
 }
 
+// TestValidateProposalNormalizationV2 pins the v2 rules: "none" as an
+// empty-field placeholder is cleared, the scroll direction may move
+// from text to target, but dictation text of a type proposal and a
+// click's label echo are never touched.
+func TestValidateProposalNormalizationV2(t *testing.T) {
+	in := chatboxInput("x")
+	apps := map[string]bool{"Chrome": true}
+	cases := []struct {
+		content string
+		want    Proposal
+		code    string
+	}{
+		// "none" placeholder in target and text (the Gemma pattern).
+		{`{"action":"back","target":"none","text":"none"}`, Proposal{Action: "back"}, ""},
+		{`{"action":"back","target":"None","text":" NONE "}`, Proposal{Action: "back"}, ""},
+		{`{"action":"stop","target":"none","text":"none"}`, Proposal{Action: "stop"}, ""},
+		{`{"action":"none","target":"none","text":"none"}`, Proposal{Action: "none"}, ""},
+		// Scroll: direction placed in text moves to target.
+		{`{"action":"scroll","target":"none","text":"scroll down"}`, Proposal{Action: "scroll", Target: "down"}, ""},
+		{`{"action":"scroll","target":"","text":"up"}`, Proposal{Action: "scroll", Target: "up"}, ""},
+		{`{"action":"scroll","target":"none","text":"Scroll Up"}`, Proposal{Action: "scroll", Target: "up"}, ""},
+		// Scroll: direction already in target, "none" echo in text clears.
+		{`{"action":"scroll","target":"down","text":"none"}`, Proposal{Action: "scroll", Target: "down"}, ""},
+		// Scroll: no direction anywhere, or free-form text, stays an error.
+		{`{"action":"scroll","target":"none","text":"none"}`, Proposal{}, ErrCodeBadTarget},
+		{`{"action":"scroll","target":"none","text":"ein Stück runter"}`, Proposal{}, ErrCodeBadTarget},
+		// Scroll: direction in target AND echoed in text is not normalized.
+		{`{"action":"scroll","target":"down","text":"scroll down"}`, Proposal{}, ErrCodeBadText},
+		// Dictation: a typed "none" is content and must survive verbatim.
+		{`{"action":"type","target":"a","text":"none"}`, Proposal{Action: "type", Target: "a", Text: "none"}, ""},
+		{`{"action":"type","target":"a","text":"None"}`, Proposal{Action: "type", Target: "a", Text: "None"}, ""},
+		// Click echoing its label in text stays bad_text (no correction).
+		{`{"action":"click","target":"a","text":"Chatbox"}`, Proposal{}, ErrCodeBadText},
+		// Normalization never invents a target.
+		{`{"action":"click","target":"none","text":""}`, Proposal{}, ErrCodeBadTarget},
+		{`{"action":"app","target":"none","text":"none"}`, Proposal{}, ErrCodeBadTarget},
+	}
+	for _, tc := range cases {
+		prop, err := ValidateProposal(tc.content, in, apps)
+		if tc.code == "" {
+			if err != nil {
+				t.Errorf("%s: unerwarteter Fehler %v", tc.content, err)
+			} else if prop != tc.want {
+				t.Errorf("%s: got %+v, want %+v", tc.content, prop, tc.want)
+			}
+			continue
+		}
+		ce, ok := err.(*Error)
+		if !ok || ce.Code != tc.code {
+			t.Errorf("%s: got %v, want code %s", tc.content, err, tc.code)
+		}
+	}
+}
+
+// TestNormalizeKeepsRealNoneTarget: an element literally carrying the ID
+// "none" is a real target and must not be normalized away.
+func TestNormalizeKeepsRealNoneTarget(t *testing.T) {
+	in := Input{Utterance: "x", App: "Test", Elements: []Element{{ID: "none", Role: "Button", Name: "Weiter"}}}
+	prop, err := ValidateProposal(`{"action":"click","target":"none","text":""}`, in, nil)
+	if err != nil || prop.Target != "none" {
+		t.Fatalf("echtes Ziel \"none\" muss bleiben: %+v %v", prop, err)
+	}
+}
+
+// TestDecideNormalizesGemmaStyle proves the normalization end to end:
+// the server answers with "none" placeholders, Decide returns a valid
+// proposal instead of bad_target.
+func TestDecideNormalizesGemmaStyle(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"action\":\"back\",\"target\":\"none\",\"text\":\"none\"}"}}]}`))
+	}))
+	defer srv.Close()
+	c, _ := New(Options{BaseURL: srv.URL + "/v1", Model: "luno-test"})
+	g := NewGuard()
+	p, err := c.Decide(context.Background(), g, g.Bind(1, "Chrome"), Input{Utterance: "Geh zurück", App: "Chrome"})
+	if err != nil || p.Action != "back" || p.Target != "" || p.Text != "" {
+		t.Fatalf("Gemma-Stil: %+v %v", p, err)
+	}
+	if NormalizationVersion != "v2" {
+		t.Fatalf("Messbedingung muss v2 sein, ist %q", NormalizationVersion)
+	}
+}
+
 func TestGateLockedInCompareMode(t *testing.T) {
 	g := Gate{CompareMode: true}
 	for _, a := range []string{"click", "type", "app", "scroll", "back", "new_tab", "none", "stop"} {
