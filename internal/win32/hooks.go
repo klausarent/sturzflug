@@ -31,6 +31,7 @@ const (
 	vkPause   = 0x13
 	vkF9      = 0x78
 	vkM       = 0x4D
+	vkP       = 0x50
 	vkShift   = 0x10
 	vkControl = 0x11
 )
@@ -91,6 +92,9 @@ const (
 	EventToggleDryRun
 	EventToggleMute
 	EventUserTakeover
+	// EventTogglePause: Ctrl+Shift+P — "Luno Pause": microphone
+	// access off until physically reactivated (same hotkey / tray).
+	EventTogglePause
 )
 
 // HookManager runs WH_KEYBOARD_LL and WH_MOUSE_LL on a single LockOSThread message pump.
@@ -104,6 +108,7 @@ type HookManager struct {
 	pttHeld    atomic.Bool
 	toggleHeld atomic.Bool
 	muteHeld   atomic.Bool
+	pauseHeld  atomic.Bool
 	hasAnchor  atomic.Bool
 	anchorX    atomic.Int32
 	anchorY    atomic.Int32
@@ -290,6 +295,21 @@ func lowLevelKeyboardProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		} else if isDown && ctrl && shift {
 			if !mgr.muteHeld.Swap(true) {
 				mgr.emit(EventToggleMute)
+			}
+			return 1
+		}
+	}
+
+	// Ctrl+Shift+P = "Luno Pause" toggle: microphone access off/on.
+	// Reuses the mute dedup flag pattern (separate key, same shape).
+	if info.vkCode == vkP {
+		ctrl := isKeyDown(vkControl)
+		shift := isKeyDown(vkShift)
+		if isUp {
+			mgr.pauseHeld.Store(false)
+		} else if isDown && ctrl && shift {
+			if !mgr.pauseHeld.Swap(true) {
+				mgr.emit(EventTogglePause)
 			}
 			return 1
 		}

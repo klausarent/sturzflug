@@ -18,6 +18,7 @@ import (
 	"github.com/klausarent/sturzflug/internal/liveguard"
 	"github.com/klausarent/sturzflug/internal/loopguard"
 	"github.com/klausarent/sturzflug/internal/privacy"
+	"github.com/klausarent/sturzflug/internal/voicepath"
 	"github.com/klausarent/sturzflug/internal/win32"
 )
 
@@ -51,6 +52,10 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 	muted.Store(!e.cfg.WakeMode) // --ptt starts muted (F9-only), normal mode starts live hands-free
 
 	updateLiveHUD := func() {
+		if e.pause != nil && e.pause.Paused() {
+			e.overlay.SetStatus(win32.StatePrivacyPaused, "PAUSE – MIKRO AUS")
+			return
+		}
 		if pttStreaming.Load() {
 			e.overlay.SetStatus(win32.StateListening, "LUNO SENDET AUDIO")
 			return
@@ -114,7 +119,7 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 	fmt.Printf("  Modus:     Gemini Live Multimodal (%s)\n", e.cfg.GeminiLiveModel)
 	fmt.Printf("  Sprache:   %s\n", micStr)
 	fmt.Printf("  Grounding: Live-UIA-DOM (~60 ms, click_id) + Bildschirmfoto + Clef-2 Fallback\n")
-	fmt.Println("  Hotkeys:   [Strg+Umschalt+M] Stumm/Freihand | [F9 halten] PTT | [Strg+Umschalt+F9] Live/Dry-Run | [Pause/Esc] Stopp | [Strg+C] Ende")
+	fmt.Println("  Hotkeys:   [Strg+Umschalt+M] Stumm/Freihand | [Strg+Umschalt+P] Luno Pause an/aus | [F9 halten] PTT | [Strg+Umschalt+F9] Live/Dry-Run | [Pause/Esc] Stopp | [Strg+C] Ende")
 	fmt.Println()
 
 	var taskSeq atomic.Int64
@@ -213,6 +218,19 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 				if outText != "" {
 					fmt.Printf("[LUNO] %s\n", outText)
 				}
+				// "Luno Pause" per Sprache: Mikro aus, bevor das
+				// Modell daraus eine Aktion macht. Reaktivierung
+				// nur physisch (Hotkey/Tray).
+				if inText != "" && voicepath.IsPauseCommand(inText, e.cfg.WakeWord) {
+					if e.pause == nil {
+						e.pause = &voicepath.PauseState{}
+					}
+					e.pause.Pause(true)
+					muted.Store(true)
+					cancelActiveTool(nil)
+					_ = liveClient.SendAudioStreamEnd(ctx)
+					fmt.Println("[PAUSE] Mikrofonzugriff aus. Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+				}
 				updateLiveHUD()
 
 			case live.EventToolCall:
@@ -297,7 +315,27 @@ func (e *Engine) runGeminiLive(ctx context.Context) error {
 				}
 				updateLiveHUD()
 
+			case win32.EventTogglePause:
+				if e.pause == nil {
+					e.pause = &voicepath.PauseState{}
+				}
+				if e.pause.Paused() {
+					e.pause.Resume()
+					muted.Store(!e.cfg.WakeMode)
+					fmt.Println("[PAUSE] Mikrofon wieder aktiv.")
+				} else {
+					e.pause.Pause(false)
+					muted.Store(true)
+					cancelActiveTool(nil)
+					_ = liveClient.SendAudioStreamEnd(ctx)
+					fmt.Println("[PAUSE] Mikrofonzugriff aus. Reaktivierung nur per [Strg+Umschalt+P] oder Tray.")
+				}
+				updateLiveHUD()
+
 			case win32.EventPTTDown:
+				if e.pause != nil && e.pause.Paused() {
+					continue
+				}
 				cancelActiveTool(nil)
 				pttStreaming.Store(true)
 				fmt.Println("[F9] Höre zu...")

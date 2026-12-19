@@ -25,8 +25,11 @@ import (
 	"github.com/klausarent/sturzflug/internal/conversation"
 	"github.com/klausarent/sturzflug/internal/decision"
 	"github.com/klausarent/sturzflug/internal/liveguard"
+	"github.com/klausarent/sturzflug/internal/namefix"
 	"github.com/klausarent/sturzflug/internal/planner"
 	"github.com/klausarent/sturzflug/internal/router"
+	"github.com/klausarent/sturzflug/internal/speakergate"
+	"github.com/klausarent/sturzflug/internal/voicepath"
 )
 
 // Monitor is one physical display in virtual-desktop coordinates.
@@ -214,6 +217,7 @@ func RunSimulated() []Result {
 	out = append(out, scenarioDenebolaLive()...)
 	out = append(out, scenarioPropertySearchContainerFocus()...)
 	out = append(out, scenarioCodexPR6()...)
+	out = append(out, scenarioVoicePathM1()...)
 	return out
 }
 
@@ -578,5 +582,51 @@ func scenarioCodexPR6() []Result {
 		10*time.Millisecond, 245*time.Millisecond, func(d time.Duration) { stopElapsed += d })
 	out = append(out, check("codex-focus-poll-stop", "Fensterwechsel/Mehrdeutigkeit: Poll stoppt vor Texteingabe",
 		stop.Stopped && !stop.Ready, ""))
+	return out
+}
+
+// M1 lokaler Sprachpfad: Pause-Befehl, STT-Umschaltung ist Config-
+// Sache (config-Tests), hier zählen Kette, Gate-Zonen und Korrektur.
+func scenarioVoicePathM1() []Result {
+	var out []Result
+
+	// Pause: Befehl wird erkannt, Diktat mit „Pause“ nicht gekapert.
+	out = append(out, check("m1-pause-command", "„Luno Pause“ wird als Pause-Befehl erkannt",
+		voicepath.IsPauseCommand("Luno Pause", "luno"), ""))
+	out = append(out, check("m1-pause-dictation-safe", "Diktat mit dem Wort Pause wird nicht gekapert",
+		!voicepath.IsPauseCommand("Schreib das Wort Pause auf", "luno"), ""))
+
+	// Pause-Zustand: an → nichts läuft, Resume nur als Zustandswechsel.
+	p := &voicepath.PauseState{}
+	p.Pause(true)
+	pausedOK := p.Paused()
+	p.Resume()
+	out = append(out, check("m1-pause-state", "Pause-Zustand an/aus sauber umschaltbar",
+		pausedOK && !p.Paused(), ""))
+
+	// Gate-Zonen aus den Messwerten: Klaus sicher, fremd sicher,
+	// dazwischen Mark. Riskant+Mark → Confirm, harmlos+Mark → frei.
+	th := speakergate.Thresholds{Pass: 0.35, Drop: 0.15}
+	zonesOK := speakergate.ZoneFor(0.48, th) == speakergate.ZonePass &&
+		speakergate.ZoneFor(0.25, th) == speakergate.ZoneMark &&
+		speakergate.ZoneFor(0.03, th) == speakergate.ZoneDrop
+	out = append(out, check("m1-gate-zones", "Sprecher-Gate: drei Zonen an Messwerten",
+		zonesOK, ""))
+	mark := speakergate.Assessment{Zone: speakergate.ZoneMark, Enrolled: true}
+	jRisky := decision.Judge(decision.Signals{Destructive: true, SpeakerUncertain: speakergate.NeedsConfirmation(mark, true)})
+	jCalm := decision.Judge(decision.Signals{SpeakerUncertain: speakergate.NeedsConfirmation(mark, false)})
+	out = append(out, check("m1-gate-decision", "Gate-Mark: riskant nur mit Bestätigung, harmlos frei",
+		jRisky.Verdict == decision.Confirm && jRisky.Reason == "speaker_uncertain_risky" && jCalm.Verdict == decision.Proceed,
+		fmt.Sprintf("risky=%s/%s harmlos=%s", jRisky.Verdict, jRisky.Reason, jCalm.Verdict)))
+
+	// Fuzzy-Korrektur: gesprochener Eigenname wird repariert,
+	// normale Sprache bleibt unangetastet.
+	c := namefix.New(nil)
+	fixed, changes := c.Correct("Öffne Notam Sain und dann Chrome")
+	plain, plainChanges := c.Correct("Öffne bitte das Fenster")
+	out = append(out, check("m1-namefix", "Eigennamen-Korrektur repariert, Alltagssprache unberührt",
+		fixed == "Öffne notamsign und dann Chrome" && len(changes) == 1 &&
+			plain == "Öffne bitte das Fenster" && len(plainChanges) == 0,
+		fmt.Sprintf("fixed=%q changes=%d", fixed, len(changes))))
 	return out
 }

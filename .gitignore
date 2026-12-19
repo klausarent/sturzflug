@@ -11,3 +11,5 @@ artifacts/
 .env
 .env.*
 config.local.json
+__pycache__/
+*.pyc
